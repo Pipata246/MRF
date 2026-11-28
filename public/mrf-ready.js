@@ -421,8 +421,12 @@ async function loadSimilarTracks(t) {
   const gen = ++_rpSimilarGen;
   const trackId = t?.id;
   try {
-    const q = encodeURIComponent((t.artist?.name || t.artist || t.title || 'pop') + '');
-    const list = (await dzArr(`/search/track?q=${q}&limit=8`)).map(normDZ).filter(x => x.id !== t.id).slice(0, 5);
+    const q = String(t.artist?.name || t.artist || t.title || 'pop');
+    const list = (typeof fetchCatalogTracks === 'function'
+      ? await fetchCatalogTracks(q, 8)
+      : [])
+      .filter((x) => x && String(x.id) !== String(t.id) && String(x.playId || '') !== String(t.playId || ''))
+      .slice(0, 5);
     if (gen !== _rpSimilarGen) return;
     if (getCurrentTrack()?.id !== trackId) return;
     _src['rp_similar'] = list;
@@ -1196,29 +1200,18 @@ async function loadFsSimilarTracks(t) {
     ? loaderHTMLShared('Ищем похожие…')
     : '<div class="fs-empty">Ищем похожие…</div>';
   try {
-    const deezerId = t.deezerId || String(t.id || '').replace(/^dz_/i, '');
-    let raw = [];
-    if (deezerId && typeof dzArr === 'function') {
-      raw = await dzArr(`/radio/track/${encodeURIComponent(deezerId)}`);
-      if (!raw.length) raw = await dzArr(`/track/${encodeURIComponent(deezerId)}/related`);
-    }
-    if (!raw.length && t.artist?.id && typeof dzArr === 'function') {
-      raw = await dzArr(`/artist/${encodeURIComponent(t.artist.id)}/top?limit=15`);
-    }
-    if (!raw.length && typeof dzArr === 'function') {
-      const q = encodeURIComponent(
-        [t.artist?.name || (typeof t.artist === 'string' ? t.artist : ''), t.title]
-          .filter(Boolean).join(' ') || 'music'
-      );
-      raw = await dzArr(`/search/track?q=${q}&limit=15`);
-    }
+    const artistQ = t.artistName || t.artist?.name || (typeof t.artist === 'string' ? t.artist : '') || '';
+    const q = [artistQ, t.title].filter(Boolean).join(' ') || artistQ || 'music';
+    const raw = typeof fetchCatalogTracks === 'function'
+      ? await fetchCatalogTracks(q, 15)
+      : [];
     if (gen !== _fsSimilarGen) return;
     const still = (typeof getCurrentTrack === 'function' ? getCurrentTrack() : null) || queue?.[queueIndex];
     if (still && trackId != null && still.id != null && String(still.id) !== String(trackId)) return;
     const curId = String(t.id || '');
-    const curDz = String(deezerId || '');
-    const list = (typeof normDZ === 'function' ? raw.map(normDZ) : raw)
-      .filter(x => x && String(x.id) !== curId && String(x.deezerId || x.id || '').replace(/^dz_/i, '') !== curDz)
+    const curPlay = String(t.playId || '');
+    const list = (raw || [])
+      .filter((x) => x && String(x.id) !== curId && (!curPlay || String(x.playId || '') !== curPlay))
       .slice(0, 8);
     if (typeof _src !== 'undefined') _src.fs_similar = list;
     if (!list.length) {
@@ -1837,11 +1830,12 @@ function ensureFsPlayerChrome() {
   if (track && track.dataset.bound !== '1') {
     track.dataset.bound = '1';
     const seek = (e) => {
-      if (!audio?.duration) return;
+      const dur = audio?.duration;
+      if (!Number.isFinite(dur) || dur <= 0) return;
       const r = track.getBoundingClientRect();
       const x = ('clientX' in e ? e.clientX : e.touches?.[0]?.clientX) || 0;
       const pct = Math.max(0, Math.min(1, (x - r.left) / Math.max(1, r.width)));
-      audio.currentTime = audio.duration * pct;
+      try { audio.currentTime = dur * pct; } catch (_) { return; }
       const fill = document.getElementById('fs-progress-fill');
       if (fill) fill.style.width = (pct * 100) + '%';
     };

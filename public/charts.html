@@ -120,17 +120,16 @@ function switchChartsMode(mode, opts) {
 async function loadCharts() {
   const box0 = document.getElementById('charts-list');
   if (box0) box0.innerHTML = `<div class="loading-placeholder"><span class="mrf-ball-spin" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>`;
-  // BACKEND TODO: Получение мировых чартов (топ-100)
-  let all = (await dzArr('/chart/0/tracks?limit=100')).map(normDZ);
-  if (_genre !== 'all') {
-    const q = encodeURIComponent(_genre);
-    const genreTracks = (await dzArr(`/search/track?q=${q}&limit=100`)).map(normDZ);
+  let all = typeof fetchCatalogCharts === 'function'
+    ? await fetchCatalogCharts(100)
+    : [];
+  if (_genre !== 'all' && typeof fetchCatalogTracks === 'function') {
+    const genreTracks = await fetchCatalogTracks(_genre, 100);
     if (genreTracks.length) all = genreTracks;
   }
   if (!document.getElementById('charts-list')) return;
   _rawCharts = all;
   _src['charts'] = all;
-  // Keep world top-100 for home → full-queue playback (ignore genre filter)
   if (_genre === 'all') _src['charts_world'] = all;
   renderChartsList(all);
   if (typeof syncPlayingRows === 'function') syncPlayingRows();
@@ -197,8 +196,10 @@ function switchGenre(btn, genre) {
 async function loadRising() {
   const rbox = document.getElementById('rising-list');
   if (rbox) rbox.innerHTML = `<div class="loading-placeholder"><span class="mrf-ball-spin" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>`;
-  // BACKEND TODO: Быстрорастущие треки
-  const rising = (await dzArr('/chart/0/tracks?limit=50')).map(normDZ).slice(15, 45);
+  const pool = typeof fetchCatalogCharts === 'function'
+    ? await fetchCatalogCharts(60)
+    : [];
+  const rising = pool.slice(Math.min(10, pool.length), Math.min(40, pool.length));
   _src['rising'] = rising;
   _risingLoaded = true;
   if (rbox) {

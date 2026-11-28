@@ -1,10 +1,11 @@
 'use strict';
 
 /**
- * VPS stream resolver — SoundCloud first, short-lived upstream URLs.
- * Re-extracts media URL often (CDN links expire). HLS → /play via ffmpeg.
+ * VPS stream resolver — SoundCloud first.
+ * Stable /play/:id + on-disk MP3 cache → instant repeats / prefetched plays.
  */
 const http = require('http');
+const path = require('path');
 const { spawn } = require('child_process');
 const { URL } = require('url');
 const crypto = require('crypto');
@@ -13,19 +14,25 @@ const fs = require('fs');
 const PORT = Number(process.env.PORT || 8787);
 const SECRET = String(process.env.MRF_STREAM_SECRET || '').trim();
 const PUBLIC_BASE = String(process.env.MRF_STREAM_PUBLIC_URL || `http://0.0.0.0:${PORT}`).replace(/\/$/, '');
-const CACHE_TTL_MS = Number(process.env.MRF_STREAM_CACHE_TTL_MS || 3 * 60 * 1000);
-const PLAY_TTL_MS = Number(process.env.MRF_STREAM_PLAY_TTL_MS || 10 * 60 * 1000);
+const CACHE_TTL_MS = Number(process.env.MRF_STREAM_CACHE_TTL_MS || 6 * 60 * 60 * 1000);
+const PLAY_TTL_MS = Number(process.env.MRF_STREAM_PLAY_TTL_MS || 6 * 60 * 60 * 1000);
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const COOKIES = String(process.env.YTDLP_COOKIES || '').trim();
 const PIPED_BASE = String(process.env.PIPED_API || 'https://api.piped.private.coffee').replace(/\/$/, '');
+const CACHE_DIR = process.env.MRF_STREAM_CACHE_DIR || path.join(__dirname, 'cache');
 const MAX_CACHE = 400;
 const MAX_PLAY = 200;
+const MIN_FILE = 24 * 1024;
 
-/** @type {Map<string, { webpage: string, title: string, duration: number|null, source: string, expires: number }>} */
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+/** @type {Map<string, { webpage: string, title: string, duration: number|null, source: string, playId: string, expires: number }>} */
 const cache = new Map();
 /** @type {Map<string, { upstream: string, title: string, expires: number }>} */
 const playMap = new Map();
+/** @type {Map<string, Promise<string>>} */
+const encoding = new Map();
 
 function send(res, status, data) {
   const body = JSON.stringify(data ?? {});
@@ -57,6 +64,76 @@ function cacheKey(artist, title) {
   return `${String(artist || '').trim().toLowerCase()}|${String(title || '').trim().toLowerCase()}`;
 }
 
+function stablePlayId(artist, title) {
+  return crypto.createHash('sha256').update(cacheKey(artist, title)).digest('hex').slice(0, 32);
+}
+
+/** Stable id from exact source (catalog) — not fuzzy artist|title. */
+function playIdFromSource(source, sourceId) {
+  const key = `${String(source || 'soundcloud').trim().toLowerCase()}|${String(sourceId || '').trim()}`;
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
+}
+
+function coverFromInfo(info) {
+  if (!info) return '';
+  if (info.thumbnail) return String(info.thumbnail);
+  const thumbs = Array.isArray(info.thumbnails) ? info.thumbnails : [];
+  if (!thumbs.length) return '';
+  const best = thumbs.slice().sort((a, b) => (Number(b.width) || 0) - (Number(a.width) || 0))[0];
+  return best?.url ? String(best.url) : '';
+}
+
+function sourceIdFromInfo(info, source) {
+  if (!info) return '';
+  if (info.id != null && String(info.id)) return String(info.id);
+  const page = String(info.webpage_url || info.original_url || '');
+  if (source === 'soundcloud') {
+    const m = /soundcloud\.com\/[^?\s]+/i.exec(page);
+    if (m) return m[0].toLowerCase();
+  }
+  if (source === 'youtube') {
+    const m = /(?:v=|youtu\.be\/)([\w-]{6,})/.exec(page);
+    if (m) return m[1];
+  }
+  return page || '';
+}
+
+function isJunkTitle(title, query) {
+  const gt = String(title || '').toLowerCase();
+  const q = String(query || '').toLowerCase();
+  const junkRe = /\b(cover|karaoke|remix|remake|bootleg|mashup|nightcore|8d|slowed|sped up|slowed ?reverb|live at|reaction|instrumental|piano version)\b/i;
+  if (!junkRe.test(gt)) return false;
+  return !junkRe.test(q);
+}
+
+function splitArtistTitle(info) {
+  const rawTitle = String(info?.title || info?.track || '').trim();
+  const uploader = String(info?.artist || info?.uploader || info?.creator || info?.channel || '').trim();
+  let artist = uploader;
+  let title = rawTitle;
+  const m = /^(.+?)\s+[-–—]\s+(.+)$/.exec(rawTitle);
+  if (m) {
+    if (!artist || artist.toLowerCase() === m[1].toLowerCase()) {
+      artist = m[1].trim();
+      title = m[2].trim();
+    }
+  }
+  return { artist, title: title || rawTitle };
+}
+
+function cacheFile(id) {
+  return path.join(CACHE_DIR, `${id}.mp3`);
+}
+
+function hasGoodFile(id) {
+  try {
+    const st = fs.statSync(cacheFile(id));
+    return st.isFile() && st.size >= MIN_FILE;
+  } catch (_) {
+    return false;
+  }
+}
+
 function getCached(key) {
   const hit = cache.get(key);
   if (!hit) return null;
@@ -75,10 +152,9 @@ function setCached(key, value) {
   cache.set(key, { ...value, expires: Date.now() + CACHE_TTL_MS });
 }
 
-function registerPlay(upstream, title) {
-  const id = crypto.createHash('sha256').update(String(upstream)).digest('hex').slice(0, 32);
+function registerPlay(id, upstream, title) {
   playMap.set(id, {
-    upstream,
+    upstream: upstream || '',
     title: title || '',
     expires: Date.now() + PLAY_TTL_MS
   });
@@ -176,26 +252,123 @@ async function extractFromTarget(target, timeoutMs = 22000) {
   };
 }
 
-async function resolveViaSearch(query, prefix, timeoutMs) {
-  const hit = await extractFromTarget(`${prefix}${query}`, timeoutMs);
-  return {
-    ...hit,
-    source: prefix.startsWith('sc') ? 'soundcloud' : 'youtube'
-  };
+function normText(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-async function resolveViaPiped(query) {
+function tokenSet(s) {
+  return new Set(normText(s).split(' ').filter((w) => w.length > 1));
+}
+
+/** 0..1 — how well candidate matches requested artist/title/duration */
+function matchScore(wantArtist, wantTitle, wantDur, gotTitle, gotDur) {
+  const wa = normText(wantArtist);
+  const wt = normText(wantTitle);
+  const gt = normText(gotTitle);
+  if (!wt || !gt) return 0;
+
+  const wantTok = tokenSet(`${wa} ${wt}`);
+  const gotTok = tokenSet(gt);
+  if (!wantTok.size || !gotTok.size) return 0;
+  let hit = 0;
+  wantTok.forEach((t) => { if (gotTok.has(t)) hit += 1; });
+  let score = hit / wantTok.size;
+
+  // Title must appear in some form
+  if (wt.length >= 4 && gt.includes(wt)) score += 0.25;
+  else {
+    const titleTok = tokenSet(wt);
+    let th = 0;
+    titleTok.forEach((t) => { if (gotTok.has(t)) th += 1; });
+    if (titleTok.size && th / titleTok.size < 0.5) score *= 0.35;
+  }
+
+  // Artist presence
+  if (wa) {
+    const artistTok = tokenSet(wa);
+    let ah = 0;
+    artistTok.forEach((t) => { if (gotTok.has(t)) ah += 1; });
+    if (artistTok.size && ah / artistTok.size >= 0.5) score += 0.15;
+    else score *= 0.7;
+  }
+
+  // Reject covers / edits when the user asked for the original
+  const junkRe = /\b(cover|karaoke|remix|remake|bootleg|mashup|nightcore|8d|slowed|sped up|slowed ?reverb|live at|reaction|instrumental|piano version|lyric video)\b/i;
+  if (junkRe.test(gt) && !junkRe.test(`${wa} ${wt}`)) {
+    score *= 0.25;
+  }
+
+  // Duration proximity (Deezer full length vs candidate)
+  const wd = Number(wantDur) || 0;
+  const gd = Number(gotDur) || 0;
+  if (wd > 30 && gd > 0) {
+    const diff = Math.abs(wd - gd);
+    if (diff <= 8) score += 0.22;
+    else if (diff <= 15) score += 0.1;
+    else if (diff <= 25) score += 0.02;
+    else if (diff > 35) score *= 0.25;
+    // Reject 30s preview-like clips when we expect a full track
+    if (gd <= 35 && wd > 50) score *= 0.1;
+  }
+
+  return Math.max(0, Math.min(1, score));
+}
+
+async function searchCandidates(query, prefix, n, timeoutMs) {
+  const raw = await runYtDlp([
+    `${prefix}${n}:${query}`,
+    '-f', 'bestaudio/best',
+    '--no-playlist',
+    '--no-warnings',
+    '-j',
+    '--skip-download',
+    '--playlist-end', String(n)
+  ], timeoutMs);
+  const lines = raw.split('\n').filter((l) => l.trim().startsWith('{'));
+  const out = [];
+  for (const line of lines) {
+    try {
+      const info = JSON.parse(line);
+      const picked = pickAudioFromInfo(info);
+      if (!picked.url) continue;
+      out.push({
+        url: picked.url,
+        protocol: picked.protocol,
+        title: info.title || '',
+        duration: typeof info.duration === 'number' ? Math.round(info.duration) : null,
+        webpage: info.webpage_url || info.original_url || '',
+        source: prefix.startsWith('sc') ? 'soundcloud' : 'youtube'
+      });
+    } catch (_) {}
+  }
+  return out;
+}
+
+async function resolveViaPiped(query, wantArtist, wantTitle, wantDur) {
   const searchUrl = `${PIPED_BASE}/search?q=${encodeURIComponent(query)}&filter=music_songs`;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
     const sRes = await fetch(searchUrl, { signal: ctrl.signal });
     if (!sRes.ok) throw new Error(`piped search ${sRes.status}`);
     const sData = await sRes.json();
     const items = Array.isArray(sData?.items) ? sData.items : [];
-    const hit = items.find((x) => x?.url && /watch\?v=/.test(x.url)) || items[0];
-    if (!hit?.url) throw new Error('piped no results');
-    const idMatch = /[?&]v=([\w-]{6,})/.exec(hit.url) || /\/([\w-]{6,})$/.exec(hit.url);
+    let best = null;
+    let bestScore = 0;
+    for (const item of items.slice(0, 6)) {
+      if (!item?.url) continue;
+      const sc = matchScore(wantArtist, wantTitle, wantDur, item.title || '', item.duration || 0);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = item;
+      }
+    }
+    if (!best || bestScore < 0.52) throw new Error('piped no good match');
+    const idMatch = /[?&]v=([\w-]{6,})/.exec(best.url) || /\/([\w-]{6,})$/.exec(best.url);
     const videoId = idMatch?.[1];
     if (!videoId) throw new Error('piped no video id');
     const stRes = await fetch(`${PIPED_BASE}/streams/${videoId}`, { signal: ctrl.signal });
@@ -208,85 +381,153 @@ async function resolveViaPiped(query) {
     return {
       url: progressive.url,
       protocol: isHlsUrl(progressive.url, '') ? 'm3u8' : 'http',
-      title: st.title || hit.title || query,
-      duration: typeof st.duration === 'number' ? Math.round(st.duration) : (hit.duration || null),
+      title: st.title || best.title || query,
+      duration: typeof st.duration === 'number' ? Math.round(st.duration) : (best.duration || null),
       webpage: `https://www.youtube.com/watch?v=${videoId}`,
-      source: 'piped'
+      source: 'piped',
+      score: bestScore
     };
   } finally {
     clearTimeout(timer);
   }
 }
 
-function toClientUrl(hit) {
-  if (!hit?.url) return null;
-  if (!isHlsUrl(hit.url, hit.protocol)) {
-    return { ...hit, proxied: false };
+function pickBestCandidate(cands, artist, title, wantDur) {
+  let best = null;
+  let bestScore = 0;
+  for (const c of cands) {
+    const sc = matchScore(artist, title, wantDur, c.title, c.duration);
+    c.score = sc;
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = c;
+    }
   }
-  const id = registerPlay(hit.url, hit.title);
-  return {
-    ...hit,
-    url: `${PUBLIC_BASE}/play/${id}`,
-    proxied: true
-  };
+  if (!best || bestScore < 0.52) return null;
+  return best;
 }
 
-async function resolveAudio(artist, title) {
+function playUrlFor(id) {
+  return `${PUBLIC_BASE}/play/${id}`;
+}
+
+async function resolveAudio(artist, title, wantDur) {
   const q = [artist, title].filter(Boolean).join(' ').trim();
   if (!q) throw Object.assign(new Error('empty query'), { statusCode: 400 });
 
   const key = cacheKey(artist, title);
+  const playId = stablePlayId(artist, title);
+  const dur = Number(wantDur) || 0;
+
+  // Instant path: MP3 already on disk — but re-check match quality
+  if (hasGoodFile(playId)) {
+    const cached = getCached(key);
+    const cTitle = (cached && cached.title) || '';
+    const cDur = Number(cached && cached.duration) || 0;
+    let sc = cached && cached.score != null ? Number(cached.score) : null;
+    if (sc == null && cTitle) sc = matchScore(artist, title, dur, cTitle, cDur);
+    const durBad = dur > 30 && cDur > 0 && Math.abs(dur - cDur) > 35;
+    const scoreBad = sc != null && sc < 0.48;
+    if (durBad || scoreBad) {
+      try { fs.unlinkSync(cacheFile(playId)); } catch (_) {}
+      cache.delete(key);
+    } else {
+      registerPlay(playId, '', title);
+      return {
+        ok: true,
+        url: playUrlFor(playId),
+        title: cTitle || title,
+        duration: cDur || dur || null,
+        source: (cached && cached.source) || 'disk',
+        score: sc != null ? sc : 1,
+        proxied: true,
+        cached: true
+      };
+    }
+  }
+
   const cached = getCached(key);
   const errors = [];
 
-  // Prefer refreshing from known webpage (faster than search, fresh CDN URL)
-  if (cached?.webpage) {
+  // Known good webpage → refresh CDN URL only
+  if (cached?.webpage && (cached.score == null || cached.score >= 0.52)) {
     try {
-      const fresh = await extractFromTarget(cached.webpage, 18000);
+      const fresh = await extractFromTarget(cached.webpage, 12000);
       const hit = {
         ...fresh,
         title: fresh.title || cached.title || title,
         duration: fresh.duration || cached.duration,
-        source: cached.source || 'cache'
+        source: cached.source || 'cache',
+        score: cached.score || 1
       };
       setCached(key, {
         webpage: hit.webpage || cached.webpage,
         title: hit.title,
         duration: hit.duration,
-        source: hit.source
+        source: hit.source,
+        playId,
+        score: hit.score
       });
-      const out = toClientUrl(hit);
-      return { ok: true, ...out, cached: true };
+      registerPlay(playId, hit.url, hit.title);
+      return {
+        ok: true,
+        url: playUrlFor(playId),
+        title: hit.title,
+        duration: hit.duration,
+        source: hit.source,
+        proxied: true,
+        cached: true
+      };
     } catch (e) {
       errors.push(e.message || String(e));
       cache.delete(key);
     }
   }
 
-  const attempts = [
-    () => resolveViaSearch(q, 'scsearch1:', 22000),
-    () => resolveViaSearch(q, 'ytsearch1:', 10000),
-    () => resolveViaPiped(q)
-  ];
+  // Parallel short searches — pick best match, reject junk
+  const searches = await Promise.allSettled([
+    searchCandidates(q, 'scsearch', 5, 14000),
+    searchCandidates(q, 'ytsearch', 5, 10000)
+  ]);
+  let cands = [];
+  searches.forEach((r) => {
+    if (r.status === 'fulfilled' && Array.isArray(r.value)) cands = cands.concat(r.value);
+    else if (r.status === 'rejected') errors.push(r.reason?.message || String(r.reason));
+  });
 
-  for (const attempt of attempts) {
+  let best = pickBestCandidate(cands, artist, title, dur);
+
+  if (!best) {
     try {
-      const hit = await attempt();
-      if (!hit?.url) continue;
-      setCached(key, {
-        webpage: hit.webpage || '',
-        title: hit.title,
-        duration: hit.duration,
-        source: hit.source
-      });
-      const out = toClientUrl(hit);
-      return { ok: true, ...out, cached: false };
+      best = await resolveViaPiped(q, artist, title, dur);
     } catch (e) {
       errors.push(e.message || String(e));
     }
   }
 
-  throw Object.assign(new Error(errors[0] || 'resolve failed'), { statusCode: 502 });
+  if (!best?.url) {
+    throw Object.assign(new Error(errors[0] || 'no matching full track'), { statusCode: 404 });
+  }
+
+  setCached(key, {
+    webpage: best.webpage || '',
+    title: best.title,
+    duration: best.duration,
+    source: best.source,
+    playId,
+    score: best.score || 0
+  });
+  registerPlay(playId, best.url, best.title);
+  return {
+    ok: true,
+    url: playUrlFor(playId),
+    title: best.title,
+    duration: best.duration,
+    source: best.source,
+    score: best.score || 0,
+    proxied: true,
+    cached: false
+  };
 }
 
 function readJson(req) {
@@ -303,8 +544,89 @@ function readJson(req) {
   });
 }
 
-function pipeFfmpeg(upstream, res) {
-  // Re-encode to mp3 — reliable in all browsers; copy/fmp4 was flaky with expired HLS
+function serveMp3File(filePath, req, res) {
+  const stat = fs.statSync(filePath);
+  const size = stat.size;
+  const range = req.headers.range;
+  const base = {
+    'Content-Type': 'audio/mpeg',
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'public, max-age=86400'
+  };
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (m) {
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Number(m[2]) : (size - 1);
+      if (start >= size || end >= size || start > end) {
+        res.writeHead(416, { ...base, 'Content-Range': `bytes */${size}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        ...base,
+        'Content-Range': `bytes ${start}-${end}/${size}`,
+        'Content-Length': end - start + 1
+      });
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+  }
+  res.writeHead(200, { ...base, 'Content-Length': size });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function encodeToCache(id, upstream) {
+  if (encoding.has(id)) return encoding.get(id);
+  const finalPath = cacheFile(id);
+  const partPath = cacheFile(id) + '.part';
+  const job = new Promise((resolve, reject) => {
+    try { fs.unlinkSync(partPath); } catch (_) {}
+    const ff = spawn(FFMPEG, [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-reconnect', '1',
+      '-reconnect_streamed', '1',
+      '-reconnect_delay_max', '2',
+      '-i', upstream,
+      '-vn',
+      '-acodec', 'libmp3lame',
+      '-ab', '128k',
+      '-f', 'mp3',
+      '-y',
+      partPath
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    ff.stderr.on('data', (d) => { err += d.toString('utf8'); });
+    ff.on('error', (e) => {
+      encoding.delete(id);
+      reject(e);
+    });
+    ff.on('close', (code) => {
+      encoding.delete(id);
+      if (code !== 0) {
+        try { fs.unlinkSync(partPath); } catch (_) {}
+        reject(new Error(err.slice(0, 300) || `ffmpeg ${code}`));
+        return;
+      }
+      try {
+        fs.renameSync(partPath, finalPath);
+        resolve(finalPath);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+  encoding.set(id, job);
+  return job;
+}
+
+/** Live tee for first listener while file is being built; later hits use disk. */
+function pipeFfmpegLive(upstream, res, id) {
+  const partPath = cacheFile(id) + '.live.part';
+  try { fs.unlinkSync(partPath); } catch (_) {}
+  const out = fs.createWriteStream(partPath);
   const ff = spawn(FFMPEG, [
     '-hide_banner',
     '-loglevel', 'error',
@@ -314,7 +636,7 @@ function pipeFfmpeg(upstream, res) {
     '-i', upstream,
     '-vn',
     '-acodec', 'libmp3lame',
-    '-ab', '160k',
+    '-ab', '128k',
     '-f', 'mp3',
     'pipe:1'
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -331,23 +653,36 @@ function pipeFfmpeg(upstream, res) {
     });
   };
 
-  ff.stdout.on('data', (chunk) => {
-    header();
-    try { res.write(chunk); } catch (_) { kill(); }
-  });
-  ff.stderr.on('data', () => {});
-
   const kill = () => {
     try { ff.kill('SIGKILL'); } catch (_) {}
   };
   res.on('close', kill);
   res.on('error', kill);
 
+  ff.stdout.on('data', (chunk) => {
+    header();
+    try { res.write(chunk); } catch (_) { kill(); }
+    try { out.write(chunk); } catch (_) {}
+  });
+  ff.stderr.on('data', () => {});
   ff.on('error', () => {
+    try { out.end(); } catch (_) {}
     if (!res.headersSent) send(res, 502, { error: 'ffmpeg failed' });
     else try { res.end(); } catch (_) {}
   });
   ff.on('close', (code) => {
+    try { out.end(); } catch (_) {}
+    if (!code) {
+      try {
+        if (fs.statSync(partPath).size >= MIN_FILE) {
+          fs.renameSync(partPath, cacheFile(id));
+        } else {
+          fs.unlinkSync(partPath);
+        }
+      } catch (_) {}
+    } else {
+      try { fs.unlinkSync(partPath); } catch (_) {}
+    }
     if (!res.writableEnded) {
       if (code && !res.headersSent) send(res, 502, { error: 'ffmpeg exit' });
       else {
@@ -358,6 +693,71 @@ function pipeFfmpeg(upstream, res) {
   });
 }
 
+async function waitForFile(id, upstream, maxMs = 90000) {
+  const start = Date.now();
+  const enc = encodeToCache(id, upstream);
+  while (Date.now() - start < maxMs) {
+    if (hasGoodFile(id)) return true;
+    try {
+      await Promise.race([
+        enc,
+        new Promise((r) => setTimeout(r, 400))
+      ]);
+    } catch (_) {
+      return hasGoodFile(id);
+    }
+    if (hasGoodFile(id)) return true;
+  }
+  return hasGoodFile(id);
+}
+
+async function handlePlay(id, req, res) {
+  // Cached file → instant progressive download + byte-range seek (like CDN preview)
+  if (hasGoodFile(id)) {
+    registerPlay(id, playMap.get(id)?.upstream || '', playMap.get(id)?.title || '');
+    serveMp3File(cacheFile(id), req, res);
+    return;
+  }
+
+  let job = playMap.get(id);
+  if (!job || Date.now() > job.expires || !job.upstream) {
+    send(res, 404, { error: 'expired' });
+    return;
+  }
+  job.expires = Date.now() + PLAY_TTL_MS;
+
+  // Warm: encode in background only
+  if (req.headers['x-mrf-warm'] === '1') {
+    encodeToCache(id, job.upstream).catch(() => {});
+    send(res, 202, { ok: true, warming: true });
+    return;
+  }
+
+  // Poll-until-ready (client seek upgrade) — JSON only, do not download the file here
+  if (req.headers['x-mrf-wait-file'] === '1') {
+    const ok = await waitForFile(id, job.upstream, 90000);
+    send(res, ok ? 200 : 503, { ok, ready: !!ok });
+    return;
+  }
+
+  // Byte-Range seek needs a finished file
+  if (req.headers.range) {
+    const ok = await waitForFile(id, job.upstream, 90000);
+    if (!ok) {
+      send(res, 503, { error: 'file not ready' });
+      return;
+    }
+    serveMp3File(cacheFile(id), req, res);
+    return;
+  }
+
+  // Cold start: live stream NOW (~1–3s to first audio), encode in parallel for seek/replay
+  encodeToCache(id, job.upstream).catch(() => {});
+  pipeFfmpegLive(job.upstream, res, id);
+}
+
+function readBodyIgnored() {}
+
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -367,7 +767,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-MRF-Stream-Secret'
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-MRF-Stream-Secret, X-MRF-Warm, X-MRF-Wait-File, Range'
       });
       res.end();
       return;
@@ -380,13 +780,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathName.startsWith('/play/')) {
       const id = pathName.slice('/play/'.length).replace(/[^a-f0-9]/gi, '');
-      const job = playMap.get(id);
-      if (!job || Date.now() > job.expires) {
-        send(res, 404, { error: 'expired' });
-        return;
-      }
-      job.expires = Date.now() + PLAY_TTL_MS;
-      pipeFfmpeg(job.upstream, res);
+      await handlePlay(id, req, res);
       return;
     }
 
@@ -399,11 +793,13 @@ const server = http.createServer(async (req, res) => {
       let artist = u.searchParams.get('artist') || '';
       let title = u.searchParams.get('title') || '';
       let q = u.searchParams.get('q') || '';
+      let duration = Number(u.searchParams.get('duration') || 0) || 0;
       if (req.method === 'POST') {
         const body = await readJson(req);
         artist = body.artist || artist;
         title = body.title || title;
         q = body.q || q;
+        if (body.duration != null) duration = Number(body.duration) || duration;
       }
       if ((!artist || !title) && q) {
         const parts = q.split(/\s+[-–—]\s+/);
@@ -414,8 +810,130 @@ const server = http.createServer(async (req, res) => {
           title = title || q;
         }
       }
-      const result = await resolveAudio(artist, title || q);
+      const result = await resolveAudio(artist, title || q, duration);
       send(res, 200, result);
+      return;
+    }
+
+    /* Catalog: SoundCloud-first metadata search (no encode) */
+    if (req.method === 'GET' && pathName === '/search-source') {
+      const q = String(u.searchParams.get('q') || '').trim();
+      const limit = Math.min(Math.max(Number(u.searchParams.get('limit') || 10) || 10, 1), 15);
+      if (!q) {
+        send(res, 400, { error: 'q required' });
+        return;
+      }
+      const raw = await runYtDlp([
+        `scsearch${limit}:${q}`,
+        '-f', 'bestaudio/best',
+        '--no-playlist',
+        '--no-warnings',
+        '-j',
+        '--skip-download',
+        '--playlist-end', String(limit)
+      ], 16000);
+      const lines = raw.split('\n').filter((l) => l.trim().startsWith('{'));
+      const items = [];
+      for (const line of lines) {
+        try {
+          const info = JSON.parse(line);
+          const source = 'soundcloud';
+          const sourceId = sourceIdFromInfo(info, source);
+          if (!sourceId) continue;
+          const { artist, title } = splitArtistTitle(info);
+          if (!title) continue;
+          if (isJunkTitle(title, q) || isJunkTitle(`${artist} ${title}`, q)) continue;
+          const dur = typeof info.duration === 'number' ? Math.round(info.duration) : null;
+          if (dur != null && dur > 0 && dur < 45) continue;
+          const webpage = info.webpage_url || info.original_url || '';
+          if (!webpage) continue;
+          const playId = playIdFromSource(source, sourceId);
+          items.push({
+            playId,
+            source,
+            sourceId,
+            webpage,
+            title,
+            artist,
+            cover: coverFromInfo(info),
+            duration: dur,
+            score: 1
+          });
+        } catch (_) {}
+      }
+      send(res, 200, { ok: true, items });
+      return;
+    }
+
+    /* Catalog: exact webpage → disk MP3 (ready when file exists) */
+    if (req.method === 'POST' && pathName === '/index') {
+      const body = await readJson(req);
+      const webpage = String(body.webpage || body.sourceUrl || '').trim();
+      if (!webpage) {
+        send(res, 400, { error: 'webpage required' });
+        return;
+      }
+      let source = String(body.source || 'soundcloud').trim().toLowerCase() || 'soundcloud';
+      let sourceId = String(body.sourceId || body.source_id || '').trim();
+      let title = String(body.title || '').trim();
+      let artist = String(body.artist || '').trim();
+      let cover = String(body.cover || '').trim();
+      let duration = body.duration != null ? Number(body.duration) || null : null;
+      const waitMs = Math.min(Math.max(Number(body.waitMs) || 52000, 5000), 90000);
+
+      const extracted = await extractFromTarget(webpage, 20000);
+      if (!sourceId) sourceId = sourceIdFromInfo({
+        id: null,
+        webpage_url: extracted.webpage || webpage,
+        original_url: webpage
+      }, source) || webpage;
+      if (!title) {
+        const split = splitArtistTitle({ title: extracted.title, artist });
+        title = split.title;
+        artist = artist || split.artist;
+      }
+      if (!cover) cover = '';
+      if (duration == null && extracted.duration) duration = extracted.duration;
+
+      const playId = playIdFromSource(source, sourceId);
+      registerPlay(playId, extracted.url, title);
+
+      if (hasGoodFile(playId)) {
+        send(res, 200, {
+          ok: true,
+          playId,
+          url: playUrlFor(playId),
+          title,
+          artist,
+          cover,
+          duration,
+          webpage: extracted.webpage || webpage,
+          source,
+          sourceId,
+          ready: true,
+          cached: true,
+          score: 1
+        });
+        return;
+      }
+
+      // Wait for encode so catalog can mark ready=true
+      const ok = await waitForFile(playId, extracted.url, waitMs);
+      send(res, 200, {
+        ok: true,
+        playId,
+        url: playUrlFor(playId),
+        title,
+        artist,
+        cover,
+        duration,
+        webpage: extracted.webpage || webpage,
+        source,
+        sourceId,
+        ready: !!ok,
+        cached: false,
+        score: 1
+      });
       return;
     }
 
@@ -432,5 +950,5 @@ if (!SECRET) {
 }
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`mrf-stream listening on :${PORT}`);
+  console.log(`mrf-stream listening on :${PORT} cache=${CACHE_DIR}`);
 });

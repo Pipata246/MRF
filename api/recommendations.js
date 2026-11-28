@@ -8,6 +8,12 @@
 const { send, setSessionCookies, withHandler } = require('../lib/http');
 const { requireUser, userClient, adminClient } = require('../lib/supabase');
 const { dzArr, dzObj, normTrack, deezerIdOf, isSpokenOrNonMusic } = require('../lib/deezer');
+const {
+  buildCatalogHomeSections,
+  buildCatalogMood,
+  ensureCatalogSeeded,
+  countReady
+} = require('../lib/catalog');
 
 const MIX_COLORS = [
   '#E91E8C', '#5B8DEF', '#E85D4C', '#C9A227', '#2BB673',
@@ -1620,6 +1626,17 @@ module.exports = withHandler(async function recommendations(req, res) {
   const force = url.searchParams.get('force') === '1';
   const localDay = resolveLocalDay(tz, dayParam, offsetMinutes);
 
+  /* Catalog-first: ready full tracks only (no Deezer play-path) */
+  let catalogCount = 0;
+  try {
+    catalogCount = await countReady(adminClient());
+  } catch (_) {
+    catalogCount = 0;
+  }
+  if (catalogCount < 16) {
+    ensureCatalogSeeded(24).catch(() => {});
+  }
+
   /* ── Mood mix ─────────────────────────────────────────── */
   if (resource === 'mood') {
     const moodId = String(url.searchParams.get('id') || '').trim();
@@ -1629,104 +1646,36 @@ module.exports = withHandler(async function recommendations(req, res) {
 
     let auth = null;
     let uid = null;
-    let sb = null;
     try {
       auth = await requireUser(req);
       if (auth.session) setSessionCookies(res, auth.session);
       uid = auth.user.id;
-      sb = userClient(auth.accessToken);
     } catch (e) {
       if (e.statusCode !== 401) throw e;
     }
 
-    if (uid && !force) {
-      try {
-        const cached = await readCachedMood(uid, localDay, moodId);
-        if (cached?.tracks?.length >= 8) {
-          return send(res, 200, { ok: true, guest: false, cached: true, localDay, playlist: cached });
-        }
-      } catch (e) {
-        console.warn('[recommendations] mood cache', e.message);
-      }
-    }
-
-    const mix = await buildMoodMix({
-      moodId,
-      sb,
-      uid,
-      localDay,
-      guest: !uid
-    });
-    if (uid) {
-      try {
-        await writeCachedMood(uid, localDay, tz, moodId, mix);
-      } catch (e) {
-        console.warn('[recommendations] mood write', e.message);
-      }
-    }
+    const mix = await buildCatalogMood(moodId, localDay);
     return send(res, 200, {
       ok: true,
       guest: !uid,
       cached: false,
       localDay,
+      catalog: true,
       playlist: mix
     });
   }
 
-  /* ── Home feed ────────────────────────────────────────── */
-  let auth;
+  /* ── Home feed (catalog) ──────────────────────────────── */
+  let auth = null;
+  let uid = null;
   try {
     auth = await requireUser(req);
+    if (auth.session) setSessionCookies(res, auth.session);
+    uid = auth.user.id;
   } catch (e) {
-    if (e.statusCode === 401) {
-      return send(res, 200, { ok: true, guest: true, localDay, sections: [] });
-    }
-    throw e;
-  }
-  if (auth.session) setSessionCookies(res, auth.session);
-
-  const sb = userClient(auth.accessToken);
-  const uid = auth.user.id;
-
-  // Day-stable: serve today's feed; if mixes missing — repair ONLY mixes
-  if (!force) {
-    try {
-      const cached = await readCachedFeed(uid, localDay);
-      if (cached) {
-        if (feedHasArtistMixes(cached)) return send(res, 200, cached);
-        const repaired = await repairMissingMixes(cached, sb, uid, localDay, tz);
-        return send(res, 200, repaired);
-      }
-    } catch (e) {
-      console.warn('[recommendations] cache read', e.message);
-    }
+    if (e.statusCode !== 401) throw e;
   }
 
-  let feed = await buildHomeFeed(sb, uid, localDay);
-  feed.localDay = localDay;
-  feed.cached = false;
-
-  if (!feed.sections || !feed.sections.length) {
-    try {
-      const prev = await readCachedFeed(uid, localDay);
-      if (prev) {
-        if (!feedHasArtistMixes(prev)) {
-          return send(res, 200, await repairMissingMixes(prev, sb, uid, localDay, tz));
-        }
-        return send(res, 200, prev);
-      }
-    } catch (_) {}
-    return send(res, 200, feed);
-  }
-
-  if (!feedHasArtistMixes(feed)) {
-    feed = await repairMissingMixes(feed, sb, uid, localDay, tz);
-  }
-
-  try {
-    await writeCachedFeed(uid, localDay, tz, feed);
-  } catch (e) {
-    console.warn('[recommendations] cache write fail', e.message);
-  }
+  const feed = await buildCatalogHomeSections(uid, localDay);
   return send(res, 200, feed);
 });

@@ -454,20 +454,22 @@ async function renderHomeCharts() {
   if (!document.getElementById('home-charts-list')) return;
 
   try {
-    const tracks = (await dzArr('/chart/0/tracks?limit=5')).map(normDZ);
+    const tracks = typeof fetchCatalogCharts === 'function'
+      ? await fetchCatalogCharts(20)
+      : [];
     const box = document.getElementById('home-charts-list');
     if (!box) return;
     _src['home'] = tracks;
     fillHomeFeature(tracks[0] || null);
     box.innerHTML = tracks.length
       ? `<div class="track-list">${tracks.map((t,i) => rowHTML(t,i,'home')).join('')}</div>`
-      : `<p style="color:var(--text-3);padding:20px">Не удалось загрузить чарты</p>`;
+      : `<p style="color:var(--text-3);padding:20px">Каталог пока пуст — подожди индексацию</p>`;
     if (typeof syncPlayingRows === 'function') syncPlayingRows();
   } catch (err) {
     console.error('[HOME] Charts error:', err);
     const box = document.getElementById('home-charts-list');
     fillHomeFeature(null);
-    if (box) box.innerHTML = `<p style="color:var(--text-3);padding:20px">Ошибка загрузки: ${err.message}</p>`;
+    if (box) box.innerHTML = `<p style="color:var(--text-3);padding:20px">Ошибка загрузки</p>`;
   }
 }
 
@@ -942,16 +944,22 @@ function homeNormLocalTrack(t) {
   if (typeof isSpokenOrNonMusic === 'function' && isSpokenOrNonMusic(t)) return null;
   const artistName = typeof t.artist === 'string' ? t.artist : (t.artist?.name || t.artistName || '');
   const cover = t.cover || t.album?.cover_medium || t.album?.cover || '';
+  const playId = t.playId || (String(t.id || '').startsWith('ct_') ? String(t.id).slice(3) : null);
   return {
-    id: t.id || (t.deezerId ? `dz_${t.deezerId}` : null),
-    deezerId: t.deezerId || (String(t.id || '').startsWith('dz_') ? String(t.id).slice(3) : null),
+    id: t.id || (playId ? `ct_${playId}` : (t.deezerId ? `dz_${t.deezerId}` : null)),
+    playId: playId || null,
+    sourceId: t.sourceId || null,
+    deezerId: t.deezerId || null,
     title: t.title || '',
     artist: t.artist && typeof t.artist === 'object' ? t.artist : { name: artistName, id: t.artistId || null },
     artistName,
     album: t.album || { cover_medium: cover, cover },
-    preview: t.preview || null,
+    preview: null,
+    streamUrl: t.streamUrl || '',
+    fullTrack: !!(t.fullTrack || t.streamUrl || t.ready),
+    ready: t.ready !== false,
     duration: t.duration || 0,
-    source: t.source || 'deezer'
+    source: t.source || (playId ? 'soundcloud' : 'deezer')
   };
 }
 
@@ -1382,7 +1390,27 @@ if (!window.__mrfRecsPaintBound) {
 async function renderHomeArtists(cachedArtists) {
   const box = document.getElementById('home-artists-row');
   if (!box) return;
-  const artists = Array.isArray(cachedArtists) ? cachedArtists : await dzArr('/chart/0/artists?limit=10');
+  let artists = Array.isArray(cachedArtists) ? cachedArtists : null;
+  if (!artists) {
+    const tracks = typeof fetchCatalogCharts === 'function'
+      ? await fetchCatalogCharts(40)
+      : [];
+    const seen = new Set();
+    artists = [];
+    for (const t of tracks) {
+      const name = String(t.artistName || t.artist?.name || '').trim();
+      if (!name) continue;
+      const k = name.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      artists.push({
+        id: null,
+        name,
+        picture_medium: t.album?.cover_medium || t.album?.cover || ''
+      });
+      if (artists.length >= 10) break;
+    }
+  }
   window.__mrfHomeLastArtists = artists;
   const js = typeof jsStr === 'function' ? jsStr : (s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
   box.innerHTML = artists.map(a => {
@@ -1394,7 +1422,7 @@ async function renderHomeArtists(cachedArtists) {
       ? `<img class="artist-chip-img" src="${pic}" alt="" loading="lazy" onerror="this.outerHTML='<span class=\\'artist-chip-img artist-chip-fallback\\'>${initial}</span>'">`
       : `<span class="artist-chip-img artist-chip-fallback">${initial}</span>`;
     return `
-    <button type="button" class="artist-chip" onclick="openArtist(${idArg},${nameArg})">
+    <button type="button" class="artist-chip" onclick="typeof goSearch==='function'?goSearch(${nameArg}):null">
       ${ava}
       <span class="artist-chip-name">${escHtml(a.name)}</span>
     </button>`;

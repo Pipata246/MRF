@@ -29,6 +29,28 @@ function isMobileLayout() {
 }
 window.isMobileLayout = isMobileLayout;
 
+/** Ready full-track catalog (SoundCloud-first). No Deezer play-path. */
+async function fetchCatalogTracks(q, limit) {
+  const params = new URLSearchParams({ resource: 'catalogSearch' });
+  if (q) params.set('q', String(q));
+  if (limit) params.set('limit', String(limit));
+  const res = await fetch('/api/library?' + params.toString(), { credentials: 'same-origin' });
+  const data = await res.json().catch(() => null);
+  return Array.isArray(data?.tracks) ? data.tracks : [];
+}
+window.fetchCatalogTracks = fetchCatalogTracks;
+
+async function fetchCatalogCharts(limit) {
+  const params = new URLSearchParams({
+    resource: 'catalogCharts',
+    limit: String(limit || 40)
+  });
+  const res = await fetch('/api/library?' + params.toString(), { credentials: 'same-origin' });
+  const data = await res.json().catch(() => null);
+  return Array.isArray(data?.tracks) ? data.tracks : [];
+}
+window.fetchCatalogCharts = fetchCatalogCharts;
+
 function applyUiLayoutMode() {
   const desktop = isDesktopLayout();
   const mode = desktop ? 'desktop' : 'mobile';
@@ -705,13 +727,24 @@ async function renderSearchFlyout(q) {
 
   fly.innerHTML = `<div class="search-flyout-empty">Ищем…</div>`;
   try {
-    const [tracks, artists] = await Promise.all([
-      dzArr(`/search/track?q=${encodeURIComponent(query)}&limit=5`),
-      dzArr(`/search/artist?q=${encodeURIComponent(query)}&limit=4`)
-    ]);
+    const tNorm = await fetchCatalogTracks(query, 8);
     if (gen !== _flyoutGen) return;
-    const tNorm = (tracks || []).map(normDZ);
-    const aList = artists || [];
+    // Artists derived from catalog hits (same origin as audio)
+    const seen = new Set();
+    const aList = [];
+    for (const t of tNorm) {
+      const name = String(t.artistName || t.artist?.name || '').trim();
+      if (!name) continue;
+      const k = name.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      aList.push({
+        id: null,
+        name,
+        picture_medium: t.album?.cover_medium || t.album?.cover || ''
+      });
+      if (aList.length >= 4) break;
+    }
     if (!tNorm.length && !aList.length) {
       fly.innerHTML = `<div class="search-flyout-empty">Ничего не найдено</div>
         <button type="button" class="search-flyout-row search-flyout-more" onclick="pickSearchFlyout('${escHtml(query).replace(/'/g, "\\'")}')">Искать «${escHtml(query)}» во вкладке Поиск</button>`;
@@ -720,7 +753,7 @@ async function renderSearchFlyout(q) {
     let html = `<div class="search-flyout-hint"><span>Результаты</span><kbd>Enter</kbd><span>— все результаты</span></div>`;
     if (aList.length) {
       html += `<div class="search-flyout-label">Артисты</div>` + aList.map(a => `
-        <button type="button" class="search-flyout-row" onclick="openArtistFromFlyout(${a.id ? Number(a.id) : 'null'},'${escHtml(a.name || '').replace(/'/g, "\\'")}')">
+        <button type="button" class="search-flyout-row" onclick="pickSearchFlyout('${escHtml(a.name || '').replace(/'/g, "\\'")}')">
           ${a.picture_medium ? `<img class="search-flyout-avatar" src="${a.picture_medium}" alt="">` : `<span class="search-flyout-avatar ph">${escHtml((a.name || '?')[0])}</span>`}
           <span class="search-flyout-meta"><span class="search-flyout-title">${escHtml(a.name || '')}</span><span class="search-flyout-sub">Исполнитель</span></span>
         </button>`).join('');
@@ -1909,8 +1942,8 @@ function mrfDayPlaylistTitle(day) {
 }
 window.mrfDayPlaylistTitle = mrfDayPlaylistTitle;
 
-const MRF_REC_CACHE_VER = 9;
-const MRF_REC_FEED_SS = 'mrf_rec_feed_v9';
+const MRF_REC_CACHE_VER = 10;
+const MRF_REC_FEED_SS = 'mrf_rec_feed_v10';
 window.__mrfRecCache = window.__mrfRecCache || { localDay: null, data: null, tz: null, ver: 0 };
 window.__mrfRecInflight = window.__mrfRecInflight || null;
 
@@ -1918,9 +1951,10 @@ function mrfRecCacheHasSections(data) {
   return !!(data && Array.isArray(data.sections) && data.sections.length);
 }
 
-/** Day cache without artist mixes is incomplete — must refetch (server repairs mixes). */
+/** Catalog feeds are complete without Deezer artist mixes. */
 function mrfRecFeedMissingMixes(data) {
   if (!data || data.guest) return false;
+  if (data.catalog) return false;
   const sec = (data.sections || []).find((s) => s.id === 'artistMixes');
   return !(sec && Array.isArray(sec.items) && sec.items.length);
 }
@@ -2002,13 +2036,6 @@ async function prefetchRecommendations(opts) {
     if (hit && !!hit.guest === !loggedIn) return hit;
   }
 
-  if (!loggedIn) {
-    // Do not clobber today's personal cache if auth is briefly unset
-    const existing = peekRecommendationsCache();
-    if (existing && !existing.guest) return existing;
-    return { ok: true, guest: true, sections: [] };
-  }
-
   if (!force && window.__mrfRecInflight && window.__mrfRecInflight.day === day) {
     return window.__mrfRecInflight.promise;
   }
@@ -2023,10 +2050,9 @@ async function prefetchRecommendations(opts) {
     if (force) q.set('force', '1');
     const res = await fetch(`/api/recommendations?${q}`, { credentials: 'same-origin' });
     const data = await res.json().catch(() => ({}));
-    if (data && data.ok !== false && mrfRecCacheHasSections(data) && !data.guest) {
+    if (data && data.ok !== false && mrfRecCacheHasSections(data)) {
       writeRecCache(data.localDay || day, data, tz);
-    } else if (data && data.ok !== false && !data.guest) {
-      // Empty API — keep previous day cache if any
+    } else if (data && data.ok !== false && loggedIn && !data.guest) {
       const prev = peekRecommendationsCache();
       if (prev && !prev.guest) return prev;
     }

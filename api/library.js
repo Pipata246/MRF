@@ -2,10 +2,12 @@
 
 /**
  * Slot: library — likes / follows / albums / playlists / saved playlists / search / recent / history
- * Routes via ?resource=likes|follows|albums|playlists|savedPlaylists|playlistSearch|playlist|recent|history
+ * + catalogSearch / catalogCharts (ready full-track index)
+ * Routes via ?resource=...
  */
 const { readBody, send, setSessionCookies, withHandler } = require('../lib/http');
-const { requireUser, userClient, anonClient } = require('../lib/supabase');
+const { requireUser, userClient, anonClient, adminClient } = require('../lib/supabase');
+const { catalogSearch, listReady, ensureCatalogSeeded } = require('../lib/catalog');
 
 function isManualPlaylistId(id) {
   return String(id || '').startsWith('pl_');
@@ -253,12 +255,17 @@ module.exports = withHandler(async function library(req, res) {
   const resource = (url.searchParams.get('resource') || '').toLowerCase();
   if (!resource) {
     return send(res, 400, {
-      error: 'resource required: likes|follows|albums|playlists|savedPlaylists|playlistSearch|playlist|recent|history'
+      error: 'resource required: likes|follows|albums|playlists|savedPlaylists|playlistSearch|playlist|recent|history|catalogSearch|catalogCharts'
     });
   }
 
   const publicGet =
-    req.method === 'GET' && (resource === 'playlistsearch' || resource === 'playlist');
+    req.method === 'GET' && (
+      resource === 'playlistsearch'
+      || resource === 'playlist'
+      || resource === 'catalogsearch'
+      || resource === 'catalogcharts'
+    );
 
   let auth = null;
   let sb;
@@ -278,6 +285,23 @@ module.exports = withHandler(async function library(req, res) {
     if (auth.session) setSessionCookies(res, auth.session);
     sb = userClient(auth.accessToken);
     uid = auth.user.id;
+  }
+
+  /* ── Catalog search / charts (ready full tracks only) ─── */
+  if (resource === 'catalogsearch') {
+    if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+    const q = url.searchParams.get('q') || url.searchParams.get('query') || '';
+    const limit = url.searchParams.get('limit') || 40;
+    const tracks = await catalogSearch(q, limit);
+    return send(res, 200, { ok: true, tracks, items: tracks });
+  }
+
+  if (resource === 'catalogcharts') {
+    if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+    const limit = Number(url.searchParams.get('limit') || 40) || 40;
+    ensureCatalogSeeded(20).catch(() => {});
+    const tracks = await listReady(adminClient(), limit, 0);
+    return send(res, 200, { ok: true, tracks, items: tracks });
   }
 
   if (resource === 'likes') {
@@ -616,6 +640,9 @@ module.exports = withHandler(async function library(req, res) {
   }
 
   send(res, 400, {
-    error: 'Unknown resource. Use likes|follows|albums|playlists|savedPlaylists|playlistSearch|playlist|recent|history'
+    error: 'Unknown resource. Use likes|follows|albums|playlists|savedPlaylists|playlistSearch|playlist|recent|history|catalogSearch|catalogCharts'
   });
 });
+
+// Catalog search may index a few tracks on cold queries
+module.exports.config = { maxDuration: 60 };

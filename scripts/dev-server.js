@@ -31,6 +31,16 @@ function loadEnvFile() {
 
 loadEnvFile();
 
+// Media proxy aborts must never kill the whole process
+process.on('unhandledRejection', (err) => {
+  if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) return;
+  console.error('[unhandledRejection]', err);
+});
+process.on('uncaughtException', (err) => {
+  if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) return;
+  console.error('[uncaughtException]', err);
+});
+
 const API = {
   '/api/auth': require('../api/auth'),
   '/api/me': require('../api/me'),

@@ -5,6 +5,7 @@
 -- ═══════════════════════════════════════════════════════════
 
 create extension if not exists "pgcrypto";
+create extension if not exists pg_trgm;
 
 -- ── Profiles ───────────────────────────────────────────────
 create table if not exists public.profiles (
@@ -351,6 +352,35 @@ create table if not exists public.user_recommendation_feeds (
 create index if not exists user_recommendation_feeds_day_idx
   on public.user_recommendation_feeds (local_day);
 
+-- ── Catalog tracks (SoundCloud-first full tracks; UI = ready only) ─
+create table if not exists public.catalog_tracks (
+  id uuid primary key default gen_random_uuid(),
+  play_id text not null,
+  source text not null,
+  source_id text not null,
+  source_url text not null default '',
+  title text not null,
+  artist text not null default '',
+  cover_url text not null default '',
+  duration integer,
+  ready boolean not null default false,
+  score real,
+  indexed_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint catalog_tracks_play_id_unique unique (play_id),
+  constraint catalog_tracks_source_unique unique (source, source_id)
+);
+
+create index if not exists catalog_tracks_ready_indexed_idx
+  on public.catalog_tracks (ready, indexed_at desc nulls last);
+
+create index if not exists catalog_tracks_title_trgm_idx
+  on public.catalog_tracks using gin (title gin_trgm_ops);
+
+create index if not exists catalog_tracks_artist_trgm_idx
+  on public.catalog_tracks using gin (artist gin_trgm_ops);
+
 -- ── RLS ────────────────────────────────────────────────────
 alter table public.profiles enable row level security;
 alter table public.user_settings enable row level security;
@@ -363,7 +393,15 @@ alter table public.saved_playlists enable row level security;
 alter table public.recent_plays enable row level security;
 alter table public.search_history enable row level security;
 alter table public.user_recommendation_feeds enable row level security;
+alter table public.catalog_tracks enable row level security;
 alter table public.billing_payments enable row level security;
+
+drop policy if exists catalog_tracks_no_client on public.catalog_tracks;
+create policy catalog_tracks_no_client
+  on public.catalog_tracks
+  for all
+  using (false)
+  with check (false);
 
 drop policy if exists billing_payments_no_client on public.billing_payments;
 create policy billing_payments_no_client
