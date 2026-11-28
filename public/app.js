@@ -1403,7 +1403,7 @@ function advancePastUnavailable() {
 
 /** In-memory full-stream resolve cache (browser). Full tracks only — no Deezer preview playback. */
 const _streamMem = new Map();
-const STREAM_MEM_TTL = 90 * 1000; // CDN/play links die fast — short cache + prefetch
+const STREAM_MEM_TTL = 40 * 60 * 1000; // stable /play ids on VPS
 const _streamInflight = new Map();
 let _prefetchAudio = null;
 
@@ -2121,13 +2121,16 @@ function restorePlayerState() {
   // Hard refresh: always start paused (soft-nav keeps the live audio element)
   _wantPlaying = false;
   try { Store.setPlayerState({ playing: false }); } catch (_) {}
-  if (!t?.preview) {
-    setPlayIcon(false);
-    syncPlayingRows();
-    return;
-  }
+  updatePlayerUI(t || { title: '', duration: 0 });
+  setPlayIcon(false);
+  syncPlayingRows();
 
-  audio.src = t.preview;
+  // Full stream only — restore src if cached; never Deezer preview
+  const mem = t ? getMemStream(t) : null;
+  const src = (t && playableSrc(t)) || mem?.url || '';
+  if (!t || !src) return;
+  applyFullStream(t, { url: src, duration: t.duration || mem?.duration });
+  audio.src = src;
   audio.volume = isMuted ? 0 : volume;
 
   const remember = typeof Store !== 'undefined' && Store.getSettings().rememberPosition !== false;
@@ -2135,6 +2138,10 @@ function restorePlayerState() {
   const applySeek = () => {
     if (seekTo > 0.25 && isFinite(audio.duration) && seekTo < audio.duration) {
       try { audio.currentTime = seekTo; } catch {}
+    }
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      const tt = el('time-total');
+      if (tt) tt.textContent = fmt(audio.duration);
     }
   };
 
