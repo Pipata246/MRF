@@ -1,0 +1,18 @@
+[Unit]
+Description=NOVALIBER stream resolver (yt-dlp)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/mrf-stream
+EnvironmentFile=/opt/mrf-stream/.env
+ExecStart=/usr/bin/node /opt/mrf-stream/server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

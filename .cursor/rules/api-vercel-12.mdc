@@ -25,6 +25,7 @@ alwaysApply: true
 | 4 | `api/recommendations.js` | Home feed + mood mixes (`?resource=home\|mood`) |
 | 5 | `api/billing.js` | YooKassa Premium (`?action=plans\|create\|status\|pending\|webhook`) |
 | 6 | `api/telegram.js` | Bot webhook + reminders (`?action=webhook\|reminders\|set_webhook`) |
-| 7–12 | **RESERVED** | Future domains only (e.g. stream / official music) — one domain per file |
+| 7 | `api/stream.js` | Full-track resolve via VPS yt-dlp (`?action=resolve\|health`) |
+| 8–12 | **RESERVED** | Future domains only (e.g. official music) — one domain per file |
 
 When adding a feature: prefer extending slots 1–4. Open a new reserved slot only for a **new domain** that cannot fit cleanly.

@@ -235,16 +235,20 @@ function renderAccountHero(box, profile, opts) {
   const statsLine = parts.join(' · ');
   const covers = accountMosaicCovers(data);
   const mosaic = accountMosaicHTML(covers);
-  let actions = '';
-  if (isSelf) {
-    actions = editMode
-      ? `<button type="button" class="btn-secondary account-edit-btn" onclick="setProfileEditMode(false)">Готово</button>`
-      : `<button type="button" class="btn-secondary account-edit-btn" onclick="setProfileEditMode(true)">Редактировать</button>`;
-  }
+  const settingsBtn = isSelf
+    ? (editMode
+      ? `<button type="button" class="pf-gear-btn" onclick="setProfileEditMode(false)" aria-label="Готово" title="Готово">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>`
+      : `<button type="button" class="pf-gear-btn" onclick="setProfileEditMode(true)" aria-label="Настройки" title="Настройки">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 00.12-.61l-1.92-3.32a.49.49 0 00-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 00-.48-.41h-3.84a.48.48 0 00-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 00-.59.22L2.74 8.87a.48.48 0 00.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94L2.86 14.5a.49.49 0 00-.12.61l1.92 3.32c.12.22.37.3.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 00-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1112 8.4a3.6 3.6 0 010 7.2z"/></svg>
+        </button>`)
+    : '';
   box.innerHTML = `
     <section class="account-hero${!covers.length ? ' is-empty' : ''}">
       <div class="liked-mosaic account-mosaic" aria-hidden="true"${mosaic ? '' : ' hidden'}>${mosaic}</div>
       <div class="account-hero-scrim" aria-hidden="true"></div>
+      ${settingsBtn}
       <div class="account-hero-main">
         <div class="account-hero-top">
           <div class="profile-avatar-wrap account-avatar-wrap${isSelf && editMode ? '' : ' is-static'}">
@@ -260,7 +264,6 @@ function renderAccountHero(box, profile, opts) {
           ? `<p class="account-bio" id="profile-bio-display">${escHtml(bio)}</p>`
           : `<p class="account-bio" id="profile-bio-display" hidden></p>`}
         ${statsLine ? `<p class="account-hero-sub">${escHtml(statsLine)}</p>` : ''}
-        ${actions ? `<div class="account-hero-actions">${actions}</div>` : ''}
       </div>
     </section>`;
 }

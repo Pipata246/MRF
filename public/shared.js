@@ -1823,7 +1823,7 @@ function schedulePageBootSlowHint() {
       hint.textContent = msg;
       requestAnimationFrame(() => hint.classList.add('is-show'));
     }
-  }, 10000);
+  }, 5000);
 }
 
 function showPageBoot() {

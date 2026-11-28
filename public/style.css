@@ -5137,26 +5137,60 @@ body.profile-booting #profile-authed-block {
 }
 
 /* Account — logout + delete */
-.pf-edit-toolbar {
-  display: flex;
-  justify-content: flex-end;
-  margin: 0 0 10px;
-}
-.pf-edit-toolbar[hidden],
 #profile-edit-view[hidden],
 #profile-public-view[hidden],
 #profile-edit-main[hidden] {
   display: none !important;
 }
-.pf-edit-close {
-  padding: 7px 12px;
-  min-height: 32px;
-  font-size: 12px;
-  font-weight: 700;
-  border-radius: 10px;
-}
 .profile-edit-hero {
+  position: relative;
   align-items: flex-start;
+}
+.pf-gear-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-3);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  cursor: pointer;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.pf-gear-btn svg {
+  display: block;
+  flex-shrink: 0;
+}
+.pf-gear-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-3));
+}
+.pf-gear-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* Top-right of the hero card (same slot as before) */
+.account-hero .pf-gear-btn,
+.profile-edit-hero .pf-gear-btn {
+  top: 14px;
+  right: 14px;
+}
+.account-hero:has(.pf-gear-btn),
+.profile-edit-hero:has(.pf-gear-btn) {
+  padding-right: 56px;
 }
 .pf-account-actions {
   display: flex;
@@ -5455,27 +5489,6 @@ body.profile-booting #profile-authed-block {
   margin: 0;
   font-size: 13px;
   color: var(--text-3);
-}
-.account-hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 4px;
-}
-.account-edit-btn {
-  padding: 8px 14px;
-  font-size: 12px;
-  font-weight: 700;
-  background: color-mix(in srgb, var(--bg-2) 82%, #fff);
-  border: 1.5px solid color-mix(in srgb, var(--accent) 55%, var(--border));
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-}
-.account-edit-btn:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, var(--bg-2));
 }
 .account-avatar-wrap.is-static { cursor: default; }
 .accounts-search-grid {
@@ -6578,7 +6591,7 @@ body.theme-light .color-swatch-custom.is-open {
   .mobile-search-row { display: flex; }
   .mobile-search-field { display: flex; }
 
-  /* Spotify glass back — fixed overlay, shimmering glass disc */
+  /* Mobile back — clean solid disc (no glass) */
   main.main-content {
     position: relative;
   }
@@ -6593,34 +6606,25 @@ body.theme-light .color-swatch-custom.is-open {
     margin: 0;
     padding: 0;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.38);
-    background:
-      linear-gradient(155deg, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0.12) 42%, rgba(255,255,255,0.06) 100%),
-      rgba(20, 20, 20, 0.28);
-    color: #fff;
-    backdrop-filter: blur(18px) saturate(1.6);
-    -webkit-backdrop-filter: blur(18px) saturate(1.6);
-    box-shadow:
-      inset 0 1px 0 rgba(255,255,255,0.55),
-      inset 0 -1px 0 rgba(0,0,0,0.18),
-      0 6px 18px rgba(0,0,0,0.28);
+    border: 1px solid var(--border);
+    background: var(--bg-3);
+    color: var(--text);
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
   .mobile-back-fab::before {
-    content: '';
-    position: absolute;
-    inset: 1px;
-    border-radius: 50%;
-    background: linear-gradient(180deg, rgba(255,255,255,0.35) 0%, transparent 48%);
-    pointer-events: none;
+    content: none;
+    display: none;
   }
   .mobile-back-fab svg {
     position: relative;
     z-index: 1;
-    filter: drop-shadow(0 1px 1px rgba(0,0,0,0.35));
+    filter: none;
   }
   /* Under sticky topbar on artist/album/etc — equal gap as left inset (14px) */
   body:not(.is-search-page):not(.is-library-page):not(.is-liked-page):not(.is-home-page) .mobile-back-fab.is-on {
@@ -6628,11 +6632,9 @@ body.theme-light .color-swatch-custom.is-open {
   }
   html[data-theme="light"] .mobile-back-fab,
   body.theme-light .mobile-back-fab {
-    border-color: rgba(255,255,255,0.55);
-    background:
-      linear-gradient(155deg, rgba(255,255,255,0.55) 0%, rgba(255,255,255,0.18) 45%, rgba(255,255,255,0.08) 100%),
-      rgba(0,0,0,0.22);
-    color: #fff;
+    border-color: var(--border);
+    background: var(--bg-2);
+    color: var(--text);
   }
   .mobile-back-fab.is-on {
     display: inline-flex;
@@ -7483,19 +7485,17 @@ body.theme-light .color-swatch-custom.is-open {
     flex-direction: column;
     gap: 10px;
   }
-  /* Mobile: only glass back fab — no «Закрыть» row / empty strip */
-  body.is-profile-page .pf-edit-toolbar {
-    display: none !important;
-    height: 0 !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    overflow: hidden !important;
-  }
-  body.is-profile-page .pf-edit-close {
-    display: none !important;
-  }
   body.is-profile-page #profile-edit-view:not([hidden]) .profile-edit-hero {
     margin-top: 0;
+  }
+  body.is-profile-page .pf-gear-btn {
+    width: 36px;
+    height: 36px;
+  }
+  body.is-profile-page .account-hero .pf-gear-btn,
+  body.is-profile-page .profile-edit-hero .pf-gear-btn {
+    top: 12px;
+    right: 12px;
   }
   .auth-card {
     max-width: none;
@@ -7538,12 +7538,6 @@ body.theme-light .color-swatch-custom.is-open {
   .pf-field-control-locked {
     margin-bottom: 0;
     max-width: none;
-  }
-  .pf-edit-toolbar {
-    margin-bottom: 0;
-  }
-  .pf-edit-close {
-    padding: 6px 10px;
   }
   .profile-edit-hero {
     padding: 14px;

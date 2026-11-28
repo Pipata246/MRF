@@ -37,7 +37,8 @@ const API = {
   '/api/library': require('../api/library'),
   '/api/recommendations': require('../api/recommendations'),
   '/api/billing': require('../api/billing'),
-  '/api/telegram': require('../api/telegram')
+  '/api/telegram': require('../api/telegram'),
+  '/api/stream': require('../api/stream')
 };
 
 const MIME = {

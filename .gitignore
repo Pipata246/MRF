@@ -4,6 +4,15 @@
 !.env.example
 .env.local
 .env.*.local
+.stream-secret.local
+scripts/_deploy_stream_vps.py
+scripts/_redeploy_stream.py
+scripts/_debug_stream_vps.py
+scripts/_test_ytdlp_clients.py
+scripts/_test_piped.py
+scripts/_test_piped_streams.py
+scripts/_test_sc.py
+scripts/_test_sc_formats.py
 public/env.js
 
 # Legacy client env generator output

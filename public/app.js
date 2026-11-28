@@ -813,6 +813,8 @@ function renderTrackList(tracks, key, container) {
   container.innerHTML = `<div class="track-list">${
     tracks.map((t,i) => rowHTML(t,i,key)).join('')
   }</div>`;
+  // Warm full-stream cache for first rows so click is instant
+  if (typeof prefetchTrackStreams === 'function') prefetchTrackStreams(tracks.slice(0, 10));
 }
 
 function eqBarsHTML() {
@@ -846,10 +848,6 @@ function rowHTML(t, i, key) {
   const playing = queueIndex>=0 && queue[queueIndex]?.id===t.id;
   const live    = playing && isPlaying && audio && !audio.paused;
 
-  const badge = t.preview
-    ? `<span class="src-badge preview">30 сек</span>`
-    : `<span class="src-badge none">нет превью</span>`;
-
   const playIco = `<svg class="play-hover" viewBox="0 0 24 24" fill="currentColor" width="14" height="14"><path d="M8 5v14l11-7z"/></svg>`;
   return `
   <div class="track-item${playing?' playing':''}${playing && !live?' is-paused':''}" data-track-id="${esc(tid)}" data-track-idx="${i}" data-track-key="${esc(key)}" data-fav-title="${esc(t.title||'')}" data-fav-artist="${esc(primaryArtist)}" onclick="playFromSrc('${esc(key)}',${i})" oncontextmenu="showTrackMenu(event,${i},'${esc(key)}');return false">
@@ -863,7 +861,7 @@ function rowHTML(t, i, key) {
       : `<div class="track-cover-placeholder">${noteSVG()}</div>`}
     <div class="track-info">
       <div class="track-title">${title}</div>
-      <div class="track-artist">${artistHtml} ${badge}</div>
+      <div class="track-artist">${artistHtml}</div>
     </div>
     <div class="track-duration">${dur}</div>
     <button type="button" class="track-like-btn${fav?' liked':''}"
@@ -1329,6 +1327,9 @@ function playFromSrc(key, index) {
     queueIndex = idx;
   }
   if (typeof notifyQueueChanged === 'function') notifyQueueChanged();
+  if (typeof prefetchTrackStreams === 'function') {
+    prefetchTrackStreams(queue.slice(queueIndex, queueIndex + 6));
+  }
   playNow();
 }
 
@@ -1400,19 +1401,79 @@ function advancePastUnavailable() {
   stopPlaybackUi();
 }
 
+/** In-memory full-stream resolve cache (browser). Full tracks only — no Deezer preview playback. */
+const _streamMem = new Map();
+const STREAM_MEM_TTL = 90 * 1000; // CDN/play links die fast — short cache + prefetch
+const _streamInflight = new Map();
+let _prefetchAudio = null;
+
+function streamCacheKey(t) {
+  if (!t) return '';
+  const artist = t.artistName || t.artist?.name || (typeof t.artist === 'string' ? t.artist : '') || '';
+  const title = t.title || '';
+  return `${String(artist).trim().toLowerCase()}|${String(title).trim().toLowerCase()}`;
+}
+
+function getMemStream(t) {
+  const key = streamCacheKey(t);
+  if (!key) return null;
+  const hit = _streamMem.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expires) {
+    _streamMem.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function setMemStream(t, data) {
+  const key = streamCacheKey(t);
+  if (!key || !data?.url) return;
+  _streamMem.set(key, {
+    url: data.url,
+    duration: data.duration || null,
+    expires: Date.now() + STREAM_MEM_TTL
+  });
+}
+
+function applyFullStream(t, full) {
+  if (!t || !full?.url) return;
+  t.streamUrl = full.url;
+  t.fullTrack = true;
+  if (full.duration && Number(full.duration) > 0) t.duration = full.duration;
+}
+
+function playableSrc(t) {
+  if (!t) return '';
+  if (t.streamUrl) return t.streamUrl;
+  const mem = getMemStream(t);
+  return mem?.url || '';
+}
+
 function startAudioForCurrent(token) {
   const t = queue[queueIndex];
-  if (!t?.preview) {
+  const src = playableSrc(t);
+  if (!src) {
     showNotification('Трек недоступен');
     advancePastUnavailable();
     return;
   }
+  applyFullStream(t, { url: src, duration: t.duration || getMemStream(t)?.duration });
   _switchingTrack = true;
   _wantPlaying = true;
   try { audio.pause(); } catch (_) {}
-  audio.src = t.preview;
+  audio.src = src;
   audio.volume = isMuted ? 0 : volume;
   audio.load();
+  const onMeta = () => {
+    if (token !== _playToken) return;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      t.duration = Math.round(audio.duration);
+      const tt = el('time-total');
+      if (tt) tt.textContent = fmt(audio.duration);
+    }
+  };
+  audio.addEventListener('loadedmetadata', onMeta, { once: true });
   audio.play()
     .then(() => {
       if (token !== _playToken) return;
@@ -1422,58 +1483,109 @@ function startAudioForCurrent(token) {
       setPlayIcon(true);
       startProgress();
       syncPlayingRows();
+      prefetchNearbyStreams();
     })
     .catch(() => {
       if (token !== _playToken) return;
       _switchingTrack = false;
-      void retryPreviewOrSkip(token);
+      void retryStreamOrSkip(token);
     });
 }
 
-async function retryPreviewOrSkip(token) {
+async function resolveFullStreamForTrack(t) {
+  if (!t) return null;
+  const mem = getMemStream(t);
+  if (mem?.url) return mem;
+
+  const key = streamCacheKey(t);
+  if (key && _streamInflight.has(key)) {
+    try { return await _streamInflight.get(key); }
+    catch (_) { return null; }
+  }
+
+  const artist = t.artistName || t.artist?.name || (typeof t.artist === 'string' ? t.artist : '') || '';
+  const title = t.title || '';
+  if (!artist && !title) return null;
+
+  const job = (async () => {
+    try {
+      const params = new URLSearchParams({ action: 'resolve' });
+      if (artist) params.set('artist', artist);
+      if (title) params.set('title', title);
+      const res = await fetch('/api/stream?' + params.toString(), { credentials: 'same-origin' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data?.url) return null;
+      const out = {
+        url: data.url,
+        duration: data.duration || null,
+        title: data.title || title
+      };
+      setMemStream(t, out);
+      return out;
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  if (key) {
+    _streamInflight.set(key, job);
+    try { return await job; }
+    finally { _streamInflight.delete(key); }
+  }
+  return job;
+}
+
+function warmStreamUrl(url) {
+  if (!url) return;
+  try {
+    if (!_prefetchAudio) _prefetchAudio = new Audio();
+    _prefetchAudio.preload = 'auto';
+    // Bust nothing — same signed URL warms ffmpeg on VPS via /api proxy
+    if (_prefetchAudio.src !== url && !String(_prefetchAudio.src || '').endsWith(url)) {
+      _prefetchAudio.src = url;
+    }
+  } catch (_) {}
+}
+
+function prefetchTrackStreams(tracks) {
+  (tracks || []).forEach((tr) => {
+    if (!tr || getMemStream(tr)) return;
+    void resolveFullStreamForTrack(tr).then((full) => {
+      if (full?.url) {
+        applyFullStream(tr, full);
+        warmStreamUrl(full.url);
+      }
+    });
+  });
+}
+
+function prefetchNearbyStreams() {
+  const idxs = [queueIndex + 1, queueIndex + 2, queueIndex + 3, queueIndex - 1]
+    .filter((i) => i >= 0 && i < queue.length && i !== queueIndex);
+  prefetchTrackStreams(idxs.map((i) => queue[i]).filter(Boolean));
+}
+
+async function retryStreamOrSkip(token) {
   if (token !== _playToken) return;
   const cur = queue[queueIndex];
-  if (cur && !cur._previewRetried) {
-    cur._previewRetried = true;
-    const oldPreview = cur.preview || '';
-    try {
-      // Prefer a different search hit — /track/:id sometimes returns a dead CDN url
-      const artist = cur.artistName || cur.artist?.name || (typeof cur.artist === 'string' ? cur.artist : '') || '';
-      const q = `${cur.title || ''} ${artist}`.trim();
-      if (q) {
-        const found = (await dzArr(`/search/track?q=${encodeURIComponent(q)}&limit=10`))
-          .map(normDZ)
-          .filter(Boolean);
-        const hit = found.find((x) => x.preview && x.preview !== oldPreview && samePlayableTrack(x, cur))
-          || found.find((x) => x.preview && x.preview !== oldPreview)
-          || found.find((x) => x.preview && samePlayableTrack(x, cur));
-        if (hit?.preview) {
-          if (token !== _playToken) return;
-          Object.assign(cur, {
-            preview: hit.preview,
-            deezerId: hit.deezerId || cur.deezerId,
-            id: hit.id || cur.id,
-            album: hit.album || cur.album,
-            cover: hit.cover || hit.album?.cover_medium || cur.cover,
-            artist: hit.artist || cur.artist,
-            artistName: hit.artist?.name || cur.artistName
-          });
-          patchStoredPreview(cur);
-          updatePlayerUI(cur);
-          startAudioForCurrent(token);
-          return;
-        }
-      }
-      const again = await ensureTrackPreview(cur, { force: true });
-      if (token !== _playToken) return;
-      if (again?.preview && again.preview !== oldPreview) {
-        Object.assign(cur, again);
-        patchStoredPreview(cur);
-        updatePlayerUI(cur);
-        startAudioForCurrent(token);
-        return;
-      }
-    } catch (_) {}
+  if (!cur) {
+    advancePastUnavailable();
+    return;
+  }
+  if (!cur._streamRetried) {
+    cur._streamRetried = true;
+    const key = streamCacheKey(cur);
+    if (key) _streamMem.delete(key);
+    cur.streamUrl = '';
+    cur.fullTrack = false;
+    const full = await resolveFullStreamForTrack(cur);
+    if (token !== _playToken) return;
+    if (full?.url) {
+      applyFullStream(cur, full);
+      updatePlayerUI(cur, { keepProgress: false });
+      startAudioForCurrent(token);
+      return;
+    }
   }
   showNotification('Трек недоступен');
   advancePastUnavailable();
@@ -1483,7 +1595,14 @@ function playNow() {
   if (queueIndex < 0 || queueIndex >= queue.length) return;
   const token = ++_playToken;
   const t = queue[queueIndex];
-  if (t) t._previewRetried = false;
+  if (t) {
+    t._streamRetried = false;
+    t.fullTrack = false;
+  }
+  // Apply cache before first paint so duration is correct (not 0:30)
+  const mem = getMemStream(t);
+  if (mem?.url) applyFullStream(t, mem);
+
   updatePlayerUI(t);
   addToRecent(t);
   renderQueuePanel();
@@ -1491,34 +1610,41 @@ function playNow() {
   syncPlayingRows();
   _wantPlaying = true;
   persistPlayer();
-  // Load full contributor list (Deezer search often returns only 1 artist)
+
   const playId = t.id;
   enrichTrackArtists(t).then(enriched => {
     if (token !== _playToken) return;
     if (queue[queueIndex]?.id !== playId && deezerIdOf(queue[queueIndex]) !== deezerIdOf({ id: playId })) return;
     Object.assign(queue[queueIndex], enriched);
-    updatePlayerUI(queue[queueIndex]);
+    updatePlayerUI(queue[queueIndex], { keepProgress: true });
     if (typeof syncRightPanel === 'function') syncRightPanel();
   }).catch(() => {});
 
   void (async () => {
     try {
-      // Always refresh preview from Deezer — library/recent URLs go stale while search is fresh
-      const ensured = await ensureTrackPreview(queue[queueIndex], { force: true });
-      if (token !== _playToken) return;
       const cur = queue[queueIndex];
       if (!cur) return;
-      if (ensured?.preview) {
-        Object.assign(cur, ensured);
-        patchStoredPreview(cur);
-        updatePlayerUI(cur);
+
+      // Instant path — already resolved
+      if (playableSrc(cur)) {
+        startAudioForCurrent(token);
+        prefetchNearbyStreams();
+        return;
       }
-      if (!cur.preview) {
+
+      // Full stream only — no Deezer 30s
+      const full = await resolveFullStreamForTrack(cur);
+      if (token !== _playToken) return;
+      if (!full?.url) {
         showNotification('Трек недоступен');
         advancePastUnavailable();
         return;
       }
+      applyFullStream(cur, full);
+      updatePlayerUI(cur);
+      syncPlayingRows();
       startAudioForCurrent(token);
+      prefetchNearbyStreams();
     } catch (_) {
       if (token !== _playToken) return;
       showNotification('Трек недоступен');
@@ -1742,12 +1868,13 @@ window.runTrackFlowAnim = runTrackFlowAnim;
 
 function syncActiveTrackClass(track) {
   const t = track || (queueIndex >= 0 ? queue[queueIndex] : null);
-  const on = !!(t && (t.title || t.id || t.preview));
+  const on = !!(t && (t.title || t.id || t.streamUrl));
   document.body.classList.toggle('has-active-track', on);
 }
 window.syncActiveTrackClass = syncActiveTrackClass;
 
-function updatePlayerUI(t) {
+function updatePlayerUI(t, opts) {
+  const keepProgress = !!(opts && opts.keepProgress);
   const flowDir = _trackFlowDir || window._trackFlowDir || 0;
   _trackFlowDir = 0;
   window._trackFlowDir = 0;
@@ -1782,16 +1909,19 @@ function updatePlayerUI(t) {
   if (c) {
     c.style.backgroundImage = cover ? `url("${cover}")` : '';
     c.style.backgroundSize = 'cover';
-  c.style.backgroundPosition = 'center';
+    c.style.backgroundPosition = 'center';
     c.style.backgroundColor = cover ? 'transparent' : 'var(--bg-3)';
     c.classList.toggle('is-empty', !cover);
   }
   const tt = el('time-total');
   const tc = el('time-current');
   const pf = el('progress-fill');
-  if (tt) tt.textContent = t.duration ? fmt(t.duration) : '0:30';
-  if (tc) tc.textContent = '0:00';
-  if (pf) pf.style.width = '0%';
+  const dur = Number(t?.duration) || (keepProgress && audio.duration) || 0;
+  if (tt) tt.textContent = dur ? fmt(dur) : '—';
+  if (!keepProgress) {
+    if (tc) tc.textContent = '0:00';
+    if (pf) pf.style.width = '0%';
+  }
   el('player-like-btn')?.classList.add('visible');
   updateNowPlayingPanel(t);
   if (typeof syncFsPlayer === 'function') syncFsPlayer(t);

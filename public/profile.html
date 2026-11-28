@@ -93,12 +93,11 @@
 
       <!-- Edit -->
       <div id="profile-edit-view" hidden>
-      <div class="pf-edit-toolbar" id="pf-edit-toolbar-main">
-        <button type="button" class="btn-secondary pf-edit-close" onclick="setProfileEditMode(false)">Закрыть</button>
-      </div>
-
       <div id="profile-edit-main">
       <div class="profile-hero profile-edit-hero">
+        <button type="button" class="pf-gear-btn pf-gear-btn-on-hero" onclick="setProfileEditMode(false)" aria-label="Закрыть" title="Закрыть">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
         <div class="profile-hero-main">
           <div class="profile-avatar-wrap" onclick="document.getElementById('avatar-upload').click()">
             <div class="profile-avatar" id="profile-avatar-display"></div>
