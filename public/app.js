@@ -781,28 +781,15 @@ async function runSearch(q) {
   currentTab = 'tracks';
   setActiveTab('tracks');
 
-  const tracks = typeof fetchCatalogTracks === 'function'
-    ? await fetchCatalogTracks(q, 50)
-    : [];
-  const seenA = new Set();
-  const artists = [];
-  for (const t of tracks) {
-    const name = String(t.artistName || t.artist?.name || '').trim();
-    if (!name) continue;
-    const k = name.toLowerCase();
-    if (seenA.has(k)) continue;
-    seenA.add(k);
-    artists.push({
-      id: null,
-      name,
-      picture_medium: t.album?.cover_medium || t.album?.cover || ''
-    });
-  }
-
+  const [rawTracks, rawArtists, rawAlbums] = await Promise.all([
+    dzArr(`/search/track?q=${enc(q)}&limit=50`),
+    dzArr(`/search/artist?q=${enc(q)}&limit=20`),
+    dzArr(`/search/album?q=${enc(q)}&limit=20`)
+  ]);
+  const tracks = (rawTracks || []).map(normDZ).filter(Boolean);
   _src['s-tracks']  = tracks;
-  _src['s-artists'] = artists;
-  _src['s-albums']  = [];
-
+  _src['s-artists'] = rawArtists || [];
+  _src['s-albums']  = rawAlbums || [];
   if (results) renderTrackList(tracks, 's-tracks', results);
 }
 
@@ -1107,26 +1094,22 @@ window.openAlbum = openAlbum;
    CHARTS
 ══════════════════════════════════ */
 async function loadHomeCharts() {
-  const home = typeof fetchCatalogCharts === 'function'
-    ? await fetchCatalogCharts(20)
-    : [];
+  const home = (await dzArr('/chart/0/tracks?limit=20')).map(normDZ).filter(Boolean);
   _src['home'] = home;
   el('home-charts-list').innerHTML = home.length
     ? `<div class="track-list">${home.map((t,i) => rowHTML(t,i,'home')).join('')}</div>`
-    : `<p style="color:var(--text-3)">Каталог пока пуст</p>`;
+    : `<p style="color:var(--text-3)">Не удалось загрузить</p>`;
 }
 
 async function loadChartsPage() {
-  const all = typeof fetchCatalogCharts === 'function'
-    ? await fetchCatalogCharts(100)
-    : [];
+  const all = (await dzArr('/chart/0/tracks?limit=100')).map(normDZ).filter(Boolean);
   _src['charts'] = all;
   el('charts-list').innerHTML = all.length
     ? `<div class="track-list">${all.map((t,i) => {
         const topClass = i===0 ? ' top-1' : i===1 ? ' top-2' : i===2 ? ' top-3' : '';
         return rowHTMLCharts(t, i, 'charts', topClass);
       }).join('')}</div>`
-    : `<p style="color:var(--text-3)">Каталог пока пуст</p>`;
+    : `<p style="color:var(--text-3)">Не удалось загрузить</p>`;
 }
 
 function rowHTMLCharts(t, i, key, extraClass='') {
@@ -1176,9 +1159,7 @@ async function searchByTag(tag) {
   el('main-search-input').value = el('big-search-input').value = tag;
   el('search-tabs').classList.add('hidden');
   el('search-results').innerHTML = loaderHTML('Загружаем жанр…');
-  const tracks = typeof fetchCatalogTracks === 'function'
-    ? await fetchCatalogTracks(tag, 50)
-    : [];
+  const tracks = (await dzArr(`/search/track?q=${enc(tag)}&limit=50`)).map(normDZ).filter(Boolean);
   const key    = `tag_${tag}`;
   _src[key]    = tracks;
   el('search-results').innerHTML = tracks.length
@@ -1452,7 +1433,7 @@ const _streamInflight = new Map();
 const _prefetchWait = [];
 let _prefetchActive = 0;
 let _playResolveBusy = false;
-const PREFETCH_MAX = 2;
+const PREFETCH_MAX = 1; // VPS is 1GB — parallel resolve OOMs it
 
 function streamCacheKey(t) {
   if (!t) return '';
@@ -1607,8 +1588,8 @@ function startAudioForCurrent(token) {
 
 async function resolveFullStreamForTrack(t) {
   if (!t) return null;
-  // Instant path: catalog row already carries ready streamUrl
-  if (t.playId && t.streamUrl && t.ready !== false && !isForbiddenPreviewUrl(t.streamUrl)) {
+  // Instant path: disk-ready catalog URL
+  if (t.playId && t.ready && t.streamUrl && !isForbiddenPreviewUrl(t.streamUrl)) {
     const out = { url: t.streamUrl, duration: t.duration || null, title: t.title || '' };
     setMemStream(t, out);
     return out;
@@ -1626,30 +1607,58 @@ async function resolveFullStreamForTrack(t) {
     || (String(t.id || '').startsWith('ct_')
       ? String(t.id).slice(3).replace(/[^a-f0-9]/gi, '')
       : '');
-  // No Deezer fuzzy resolve — only catalog playId
-  if (!playId) return null;
 
   const job = (async () => {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12000);
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     try {
-      const params = new URLSearchParams({ action: 'ensure', playId });
+      // Catalog path
+      if (playId) {
+        const params = new URLSearchParams({ action: 'ensure', playId });
+        const res = await fetch('/api/stream?' + params.toString(), {
+          credentials: 'same-origin',
+          signal: ctrl.signal
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.ok && data?.url) {
+          const out = {
+            url: data.url,
+            duration: data.track?.duration || t.duration || null,
+            title: data.track?.title || t.title || ''
+          };
+          t.streamUrl = data.url;
+          t.fullTrack = true;
+          t.ready = true;
+          t.playId = playId;
+          if (data.track?.album) t.album = data.track.album;
+          setMemStream(t, out);
+          applyFullStream(t, out);
+          warmPlayUrl(out.url);
+          return out;
+        }
+      }
+
+      // Deezer / legacy tracks — resolve by artist+title (fail-fast)
+      const artist = t.artistName || t.artist?.name || (typeof t.artist === 'string' ? t.artist : '') || '';
+      const title = t.title || '';
+      if (!artist && !title) return null;
+      const params = new URLSearchParams({ action: 'resolve' });
+      if (artist) params.set('artist', artist);
+      if (title) params.set('title', title);
+      const dur = Number(t.duration) || 0;
+      if (dur > 0) params.set('duration', String(Math.round(dur)));
       const res = await fetch('/api/stream?' + params.toString(), {
         credentials: 'same-origin',
         signal: ctrl.signal
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok || !data?.url) return null;
+      if (data.score != null && Number(data.score) < 0.52) return null;
       const out = {
         url: data.url,
-        duration: data.track?.duration || t.duration || null,
-        title: data.track?.title || t.title || ''
+        duration: data.duration || dur || null,
+        title: data.title || title
       };
-      t.streamUrl = data.url;
-      t.fullTrack = true;
-      t.ready = true;
-      t.playId = playId;
-      if (data.track?.album) t.album = data.track.album;
       setMemStream(t, out);
       applyFullStream(t, out);
       warmPlayUrl(out.url);
@@ -1765,8 +1774,8 @@ function playNow() {
   const t = queue[queueIndex];
   if (t) t._streamRetried = false;
 
-  // Catalog ready URL → treat as cached before paint
-  if (t?.playId && t.streamUrl && t.ready !== false) {
+  // Disk-ready catalog URL → paint immediately
+  if (t?.playId && t.ready && t.streamUrl) {
     applyFullStream(t, { url: t.streamUrl, duration: t.duration });
   }
   const mem = getMemStream(t);

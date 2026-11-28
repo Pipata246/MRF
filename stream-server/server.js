@@ -33,6 +33,13 @@ const cache = new Map();
 const playMap = new Map();
 /** @type {Map<string, Promise<string>>} */
 const encoding = new Map();
+/** Serialize ffmpeg — tiny VPS OOMs with parallel encodes */
+let encodeChain = Promise.resolve();
+function enqueueEncode(fn) {
+  const run = encodeChain.then(fn, fn);
+  encodeChain = run.then(() => {}, () => {});
+  return run;
+}
 
 function send(res, status, data) {
   const body = JSON.stringify(data ?? {});
@@ -174,15 +181,18 @@ function isHlsUrl(url, protocol) {
   return p.includes('m3u8') || u.includes('.m3u8') || u.includes('playlist.m3u8');
 }
 
+/** Only one yt-dlp at a time — parallel runs OOM a 1GB VPS. */
+let ytdlpChain = Promise.resolve();
 function runYtDlp(args, timeoutMs = 25000) {
-  return new Promise((resolve, reject) => {
+  const run = () => new Promise((resolve, reject) => {
     const fullArgs = [...args];
     if (COOKIES && fs.existsSync(COOKIES)) {
       fullArgs.unshift('--cookies', COOKIES);
     }
     const child = spawn(YTDLP, fullArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      env: { ...process.env, PYTHONUNBUFFERED: '1' }
     });
     let stdout = '';
     let stderr = '';
@@ -190,7 +200,13 @@ function runYtDlp(args, timeoutMs = 25000) {
       try { child.kill('SIGKILL'); } catch (_) {}
       reject(new Error('yt-dlp timeout'));
     }, timeoutMs);
-    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8');
+      // Cap memory: flat search JSON shouldn't need megabytes of buffer
+      if (stdout.length > 2_000_000) {
+        try { child.kill('SIGKILL'); } catch (_) {}
+      }
+    });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
     child.on('error', (e) => {
       clearTimeout(timer);
@@ -205,6 +221,9 @@ function runYtDlp(args, timeoutMs = 25000) {
       resolve(stdout.trim());
     });
   });
+  const job = ytdlpChain.then(run, run);
+  ytdlpChain = job.then(() => {}, () => {});
+  return job;
 }
 
 function parseYtJson(raw) {
@@ -318,11 +337,11 @@ function matchScore(wantArtist, wantTitle, wantDur, gotTitle, gotDur) {
   return Math.max(0, Math.min(1, score));
 }
 
-async function searchCandidates(query, prefix, n, timeoutMs) {
+/** Lightweight flat search — no audio URL yet (extract later for winner only). */
+async function searchCandidatesFlat(query, prefix, n, timeoutMs) {
   const raw = await runYtDlp([
     `${prefix}${n}:${query}`,
-    '-f', 'bestaudio/best',
-    '--no-playlist',
+    '--flat-playlist',
     '--no-warnings',
     '-j',
     '--skip-download',
@@ -333,14 +352,20 @@ async function searchCandidates(query, prefix, n, timeoutMs) {
   for (const line of lines) {
     try {
       const info = JSON.parse(line);
-      const picked = pickAudioFromInfo(info);
-      if (!picked.url) continue;
+      let webpage = info.url || info.webpage_url || info.original_url || '';
+      if (webpage && !/^https?:\/\//i.test(webpage) && prefix.startsWith('sc')) {
+        webpage = `https://soundcloud.com/${String(webpage).replace(/^\/+/, '')}`;
+      }
+      if (!webpage) continue;
+      // SC flat search often reports duration=30 (snippet) — ignore that for scoring
+      let duration = typeof info.duration === 'number' ? Math.round(info.duration) : null;
+      if (duration != null && duration > 0 && duration <= 35) duration = null;
       out.push({
-        url: picked.url,
-        protocol: picked.protocol,
-        title: info.title || '',
-        duration: typeof info.duration === 'number' ? Math.round(info.duration) : null,
-        webpage: info.webpage_url || info.original_url || '',
+        url: '',
+        protocol: '',
+        title: info.title || info.track || '',
+        duration,
+        webpage,
         source: prefix.startsWith('sc') ? 'soundcloud' : 'youtube'
       });
     } catch (_) {}
@@ -484,20 +509,33 @@ async function resolveAudio(artist, title, wantDur) {
     }
   }
 
-  // Parallel short searches — pick best match, reject junk
-  const searches = await Promise.allSettled([
-    searchCandidates(q, 'scsearch', 5, 14000),
-    searchCandidates(q, 'ytsearch', 5, 10000)
-  ]);
-  let cands = [];
-  searches.forEach((r) => {
-    if (r.status === 'fulfilled' && Array.isArray(r.value)) cands = cands.concat(r.value);
-    else if (r.status === 'rejected') errors.push(r.reason?.message || String(r.reason));
-  });
+  // SC flat search only (1GB VPS) — then extract the single best webpage
+  let best = null;
+  try {
+    const cands = await searchCandidatesFlat(q, 'scsearch', 3, 12000);
+    best = pickBestCandidate(cands, artist, title, dur);
+  } catch (e) {
+    errors.push(e.message || String(e));
+  }
 
-  let best = pickBestCandidate(cands, artist, title, dur);
+  if (best?.webpage && !best.url) {
+    try {
+      const fresh = await extractFromTarget(best.webpage, 16000);
+      best = {
+        ...best,
+        url: fresh.url,
+        protocol: fresh.protocol,
+        title: fresh.title || best.title,
+        duration: fresh.duration || best.duration,
+        webpage: fresh.webpage || best.webpage
+      };
+    } catch (e) {
+      errors.push(e.message || String(e));
+      best = null;
+    }
+  }
 
-  if (!best) {
+  if (!best?.url) {
     try {
       best = await resolveViaPiped(q, artist, title, dur);
     } catch (e) {
@@ -581,7 +619,12 @@ function encodeToCache(id, upstream) {
   if (encoding.has(id)) return encoding.get(id);
   const finalPath = cacheFile(id);
   const partPath = cacheFile(id) + '.part';
-  const job = new Promise((resolve, reject) => {
+  const job = enqueueEncode(() => new Promise((resolve, reject) => {
+    if (hasGoodFile(id)) {
+      encoding.delete(id);
+      resolve(finalPath);
+      return;
+    }
     try { fs.unlinkSync(partPath); } catch (_) {}
     const ff = spawn(FFMPEG, [
       '-hide_banner',
@@ -592,7 +635,9 @@ function encodeToCache(id, upstream) {
       '-i', upstream,
       '-vn',
       '-acodec', 'libmp3lame',
-      '-ab', '128k',
+      '-ab', '96k',
+      '-ac', '2',
+      '-ar', '44100',
       '-f', 'mp3',
       '-y',
       partPath
@@ -617,7 +662,7 @@ function encodeToCache(id, upstream) {
         reject(e);
       }
     });
-  });
+  }));
   encoding.set(id, job);
   return job;
 }
@@ -823,31 +868,51 @@ const server = http.createServer(async (req, res) => {
         send(res, 400, { error: 'q required' });
         return;
       }
+      // 1GB VPS: disable heavy SC listing while playback needs the only yt-dlp slot.
+      // Re-enable when the box has ≥2GB RAM.
+      if (process.env.MRF_STREAM_SEARCH !== '1') {
+        send(res, 200, { ok: true, items: [], disabled: true });
+        return;
+      }
+      // flat + line JSON: low RAM. SC often reports duration=30 in search — don't drop those.
+      const n = Math.min(limit, 5);
       const raw = await runYtDlp([
-        `scsearch${limit}:${q}`,
-        '-f', 'bestaudio/best',
-        '--no-playlist',
+        `scsearch${n}:${q}`,
+        '--flat-playlist',
         '--no-warnings',
         '-j',
         '--skip-download',
-        '--playlist-end', String(limit)
-      ], 16000);
+        '--playlist-end', String(n)
+      ], 12000);
       const lines = raw.split('\n').filter((l) => l.trim().startsWith('{'));
       const items = [];
       for (const line of lines) {
         try {
           const info = JSON.parse(line);
           const source = 'soundcloud';
-          const sourceId = sourceIdFromInfo(info, source);
-          if (!sourceId) continue;
-          const { artist, title } = splitArtistTitle(info);
+          let webpage = info.url || info.webpage_url || info.original_url || '';
+          if (webpage && !/^https?:\/\//i.test(webpage)) {
+            webpage = `https://soundcloud.com/${String(webpage).replace(/^\/+/, '')}`;
+          }
+          const sourceId = sourceIdFromInfo({
+            id: info.id,
+            webpage_url: webpage,
+            original_url: webpage
+          }, source) || webpage;
+          if (!sourceId || !webpage) continue;
+          const { artist, title } = splitArtistTitle({
+            title: info.title || info.track,
+            artist: info.uploader || info.creator || (Array.isArray(info.artists) ? info.artists[0] : '') || info.channel
+          });
           if (!title) continue;
           if (isJunkTitle(title, q) || isJunkTitle(`${artist} ${title}`, q)) continue;
           const dur = typeof info.duration === 'number' ? Math.round(info.duration) : null;
-          if (dur != null && dur > 0 && dur < 45) continue;
-          const webpage = info.webpage_url || info.original_url || '';
-          if (!webpage) continue;
           const playId = playIdFromSource(source, sourceId);
+          const thumbs = Array.isArray(info.thumbnails) ? info.thumbnails : [];
+          const cover = coverFromInfo(info)
+            || thumbs.find((t) => /t500x500|large|original/i.test(String(t.id || t.url || '')))?.url
+            || thumbs[thumbs.length - 1]?.url
+            || '';
           items.push({
             playId,
             source,
@@ -855,8 +920,8 @@ const server = http.createServer(async (req, res) => {
             webpage,
             title,
             artist,
-            cover: coverFromInfo(info),
-            duration: dur,
+            cover,
+            duration: dur && dur > 35 ? dur : null,
             score: 1
           });
         } catch (_) {}
@@ -879,9 +944,11 @@ const server = http.createServer(async (req, res) => {
       let artist = String(body.artist || '').trim();
       let cover = String(body.cover || '').trim();
       let duration = body.duration != null ? Number(body.duration) || null : null;
-      const waitMs = Math.min(Math.max(Number(body.waitMs) || 52000, 5000), 90000);
+      // waitMs=0 (default for catalog): register + background encode, return immediately
+      // waitMs>0: optional wait for disk file (seed jobs only)
+      const waitMs = Math.min(Math.max(Number(body.waitMs) || 0, 0), 90000);
 
-      const extracted = await extractFromTarget(webpage, 20000);
+      const extracted = await extractFromTarget(webpage, 18000);
       if (!sourceId) sourceId = sourceIdFromInfo({
         id: null,
         webpage_url: extracted.webpage || webpage,
@@ -898,27 +965,17 @@ const server = http.createServer(async (req, res) => {
       const playId = playIdFromSource(source, sourceId);
       registerPlay(playId, extracted.url, title);
 
-      if (hasGoodFile(playId)) {
-        send(res, 200, {
-          ok: true,
-          playId,
-          url: playUrlFor(playId),
-          title,
-          artist,
-          cover,
-          duration,
-          webpage: extracted.webpage || webpage,
-          source,
-          sourceId,
-          ready: true,
-          cached: true,
-          score: 1
-        });
-        return;
+      const cached = hasGoodFile(playId);
+      if (!cached) {
+        // Background encode — /play can live-pipe meanwhile
+        encodeToCache(playId, extracted.url).catch(() => {});
       }
 
-      // Wait for encode so catalog can mark ready=true
-      const ok = await waitForFile(playId, extracted.url, waitMs);
+      let ready = cached;
+      if (!ready && waitMs > 0) {
+        ready = await waitForFile(playId, extracted.url, waitMs);
+      }
+
       send(res, 200, {
         ok: true,
         playId,
@@ -930,8 +987,9 @@ const server = http.createServer(async (req, res) => {
         webpage: extracted.webpage || webpage,
         source,
         sourceId,
-        ready: !!ok,
-        cached: false,
+        ready: !!ready,
+        playable: true,
+        cached: !!cached,
         score: 1
       });
       return;

@@ -454,16 +454,14 @@ async function renderHomeCharts() {
   if (!document.getElementById('home-charts-list')) return;
 
   try {
-    const tracks = typeof fetchCatalogCharts === 'function'
-      ? await fetchCatalogCharts(20)
-      : [];
+    const tracks = (await dzArr('/chart/0/tracks?limit=20')).map(normDZ).filter(Boolean);
     const box = document.getElementById('home-charts-list');
     if (!box) return;
     _src['home'] = tracks;
     fillHomeFeature(tracks[0] || null);
     box.innerHTML = tracks.length
       ? `<div class="track-list">${tracks.map((t,i) => rowHTML(t,i,'home')).join('')}</div>`
-      : `<p style="color:var(--text-3);padding:20px">Каталог пока пуст — подожди индексацию</p>`;
+      : `<p style="color:var(--text-3);padding:20px">Не удалось загрузить чарты</p>`;
     if (typeof syncPlayingRows === 'function') syncPlayingRows();
   } catch (err) {
     console.error('[HOME] Charts error:', err);
@@ -1390,27 +1388,7 @@ if (!window.__mrfRecsPaintBound) {
 async function renderHomeArtists(cachedArtists) {
   const box = document.getElementById('home-artists-row');
   if (!box) return;
-  let artists = Array.isArray(cachedArtists) ? cachedArtists : null;
-  if (!artists) {
-    const tracks = typeof fetchCatalogCharts === 'function'
-      ? await fetchCatalogCharts(40)
-      : [];
-    const seen = new Set();
-    artists = [];
-    for (const t of tracks) {
-      const name = String(t.artistName || t.artist?.name || '').trim();
-      if (!name) continue;
-      const k = name.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      artists.push({
-        id: null,
-        name,
-        picture_medium: t.album?.cover_medium || t.album?.cover || ''
-      });
-      if (artists.length >= 10) break;
-    }
-  }
+  const artists = Array.isArray(cachedArtists) ? cachedArtists : await dzArr('/chart/0/artists?limit=10');
   window.__mrfHomeLastArtists = artists;
   const js = typeof jsStr === 'function' ? jsStr : (s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
   box.innerHTML = artists.map(a => {
@@ -1422,7 +1400,7 @@ async function renderHomeArtists(cachedArtists) {
       ? `<img class="artist-chip-img" src="${pic}" alt="" loading="lazy" onerror="this.outerHTML='<span class=\\'artist-chip-img artist-chip-fallback\\'>${initial}</span>'">`
       : `<span class="artist-chip-img artist-chip-fallback">${initial}</span>`;
     return `
-    <button type="button" class="artist-chip" onclick="typeof goSearch==='function'?goSearch(${nameArg}):null">
+    <button type="button" class="artist-chip" onclick="openArtist(${idArg},${nameArg})">
       ${ava}
       <span class="artist-chip-name">${escHtml(a.name)}</span>
     </button>`;

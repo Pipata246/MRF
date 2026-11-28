@@ -120,11 +120,9 @@ function switchChartsMode(mode, opts) {
 async function loadCharts() {
   const box0 = document.getElementById('charts-list');
   if (box0) box0.innerHTML = `<div class="loading-placeholder"><span class="mrf-ball-spin" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>`;
-  let all = typeof fetchCatalogCharts === 'function'
-    ? await fetchCatalogCharts(100)
-    : [];
-  if (_genre !== 'all' && typeof fetchCatalogTracks === 'function') {
-    const genreTracks = await fetchCatalogTracks(_genre, 100);
+  let all = (await dzArr('/chart/0/tracks?limit=100')).map(normDZ).filter(Boolean);
+  if (_genre !== 'all') {
+    const genreTracks = (await dzArr(`/search/track?q=${encodeURIComponent(_genre)}&limit=100`)).map(normDZ).filter(Boolean);
     if (genreTracks.length) all = genreTracks;
   }
   if (!document.getElementById('charts-list')) return;
@@ -196,10 +194,7 @@ function switchGenre(btn, genre) {
 async function loadRising() {
   const rbox = document.getElementById('rising-list');
   if (rbox) rbox.innerHTML = `<div class="loading-placeholder"><span class="mrf-ball-spin" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>`;
-  const pool = typeof fetchCatalogCharts === 'function'
-    ? await fetchCatalogCharts(60)
-    : [];
-  const rising = pool.slice(Math.min(10, pool.length), Math.min(40, pool.length));
+  const rising = (await dzArr('/chart/0/tracks?limit=50')).map(normDZ).filter(Boolean).slice(15, 45);
   _src['rising'] = rising;
   _risingLoaded = true;
   if (rbox) {

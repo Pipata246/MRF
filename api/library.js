@@ -299,7 +299,6 @@ module.exports = withHandler(async function library(req, res) {
   if (resource === 'catalogcharts') {
     if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
     const limit = Number(url.searchParams.get('limit') || 40) || 40;
-    ensureCatalogSeeded(20).catch(() => {});
     const tracks = await listReady(adminClient(), limit, 0);
     return send(res, 200, { ok: true, tracks, items: tracks });
   }

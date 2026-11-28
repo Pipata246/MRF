@@ -727,24 +727,13 @@ async function renderSearchFlyout(q) {
 
   fly.innerHTML = `<div class="search-flyout-empty">Ищем…</div>`;
   try {
-    const tNorm = await fetchCatalogTracks(query, 8);
+    const [tracks, artists] = await Promise.all([
+      dzArr(`/search/track?q=${encodeURIComponent(query)}&limit=5`),
+      dzArr(`/search/artist?q=${encodeURIComponent(query)}&limit=4`)
+    ]);
     if (gen !== _flyoutGen) return;
-    // Artists derived from catalog hits (same origin as audio)
-    const seen = new Set();
-    const aList = [];
-    for (const t of tNorm) {
-      const name = String(t.artistName || t.artist?.name || '').trim();
-      if (!name) continue;
-      const k = name.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      aList.push({
-        id: null,
-        name,
-        picture_medium: t.album?.cover_medium || t.album?.cover || ''
-      });
-      if (aList.length >= 4) break;
-    }
+    const tNorm = (tracks || []).map(normDZ).filter(Boolean);
+    const aList = artists || [];
     if (!tNorm.length && !aList.length) {
       fly.innerHTML = `<div class="search-flyout-empty">Ничего не найдено</div>
         <button type="button" class="search-flyout-row search-flyout-more" onclick="pickSearchFlyout('${escHtml(query).replace(/'/g, "\\'")}')">Искать «${escHtml(query)}» во вкладке Поиск</button>`;
@@ -753,7 +742,7 @@ async function renderSearchFlyout(q) {
     let html = `<div class="search-flyout-hint"><span>Результаты</span><kbd>Enter</kbd><span>— все результаты</span></div>`;
     if (aList.length) {
       html += `<div class="search-flyout-label">Артисты</div>` + aList.map(a => `
-        <button type="button" class="search-flyout-row" onclick="pickSearchFlyout('${escHtml(a.name || '').replace(/'/g, "\\'")}')">
+        <button type="button" class="search-flyout-row" onclick="openArtistFromFlyout(${a.id ? Number(a.id) : 'null'},'${escHtml(a.name || '').replace(/'/g, "\\'")}')">
           ${a.picture_medium ? `<img class="search-flyout-avatar" src="${a.picture_medium}" alt="">` : `<span class="search-flyout-avatar ph">${escHtml((a.name || '?')[0])}</span>`}
           <span class="search-flyout-meta"><span class="search-flyout-title">${escHtml(a.name || '')}</span><span class="search-flyout-sub">Исполнитель</span></span>
         </button>`).join('');

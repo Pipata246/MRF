@@ -436,32 +436,17 @@ async function pageRunSearch(q) {
 
   try {
     const nickQ = (typeof accountLooksLikeNick === 'function' && accountLooksLikeNick(q)) ? q : '';
-    const [catalogTracks, publicPlaylists, accounts] = await Promise.all([
-      (typeof fetchCatalogTracks === 'function'
-        ? fetchCatalogTracks(q, 50)
-        : Promise.resolve([])),
+    // Deezer = instant catalog UI; SoundCloud catalog indexes in background when available
+    const [rawTracks, rawArtists, rawAlbums, publicPlaylists, accounts] = await Promise.all([
+      dzArr(`/search/track?q=${encodeURIComponent(q)}&limit=50`),
+      dzArr(`/search/artist?q=${encodeURIComponent(q)}&limit=20`),
+      dzArr(`/search/album?q=${encodeURIComponent(q)}&limit=20`),
       searchPublicPlaylists(q),
       nickQ && typeof searchAccountsApi === 'function' ? searchAccountsApi(nickQ) : Promise.resolve([])
     ]);
-    _searchPageResults.tracks = catalogTracks || [];
-    // Artists derived from same catalog origin (covers match audio)
-    const seenA = new Set();
-    _searchPageResults.artists = [];
-    for (const t of _searchPageResults.tracks) {
-      const name = String(t.artistName || t.artist?.name || '').trim();
-      if (!name) continue;
-      const k = name.toLowerCase();
-      if (seenA.has(k)) continue;
-      seenA.add(k);
-      _searchPageResults.artists.push({
-        id: null,
-        name,
-        picture_medium: t.album?.cover_medium || t.album?.cover || '',
-        nb_fan: 0
-      });
-      if (_searchPageResults.artists.length >= 20) break;
-    }
-    _searchPageResults.albums = [];
+    _searchPageResults.tracks  = (rawTracks || []).map(normDZ).filter(Boolean);
+    _searchPageResults.artists = (rawArtists || []).slice().sort((a, b) => (+b.nb_fan || 0) - (+a.nb_fan || 0));
+    _searchPageResults.albums  = rawAlbums || [];
     _searchPageResults.playlists = publicPlaylists || [];
     _searchPageResults.accounts = accounts || [];
 
